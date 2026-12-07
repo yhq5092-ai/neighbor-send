@@ -7,7 +7,7 @@
 
 2. flutter test --reporter expanded
 结果：22 项全部通过。
-核心测试 15 项：双向真实 HTTP 传输（中文/空格/空文件）、重名及持久化、
+原有核心测试 15 项：双向真实 HTTP 传输（中文/空格/空文件）、重名及持久化、
 拒绝后重发、发送方取消、错误校验值清理、令牌与路径约束、大小超额清理、
 忙碌时拒绝第二批、8 MiB 二进制、确认及空闲超时、存储目录不可写、
 上传途中 TCP 断连清理、连续批次的拒绝状态保留、Windows 保留名称及无效元数据、三客户端六方向路由。
@@ -28,7 +28,7 @@ SHA-256：e18e3f358b46eae9266ac36a5ff6347f6bf09711dff389597f237d5fe83111d8
 三实例测试为本机进程模拟六方向路由，不代表三种真实操作系统已验收。
 
 5. 发布与实测边界
-Windows 二进制需要 Windows 构建环境，当前 Mac 未生成 Windows 发布包。
+Windows 1.0.1 已通过私有仓库 GitHub Actions 的 Windows 构建、22 项测试及原生启动检查；本地接收 API 响应正常。真实 Windows 与手机/Mac 互传待用户验收。
 Android 构建状态见 dist/交付状态.txt。
 真机安装、权限、多播发现、系统文件打开导出、实际 Wi-Fi 双向传输、
 断网与防火墙、手机后台行为，均以真机验收.csv 的后续实际记录为准。
@@ -38,9 +38,9 @@ Mac 已使用 Xcode 27.2 完成发布构建，arm64/x86_64 通用二进制签名
 安装到 /Applications/NeighborSend.app 并启动，127.0.0.1:53318/neighbor/v1/info 返回正常。
 Mac 系统文件选择、真实跨设备传输与本地网络发现仍需人工验收。
 
-Android 发布构建成功：APK 1.0.0，minSdk 29，targetSdk 36。
+Android 发布构建成功：APK 1.0.1，minSdk 29，targetSdk 36。
 包含 arm64-v8a、armeabi-v7a、x86_64；APK v2 签名验证通过，ZIP 内容校验通过。
-随后 Gradle 离线 assembleRelease 重建成功。尚未真机安装、打开或传输验收。
+随后 Gradle 离线 assembleRelease 重建成功。用户已反馈旧版手动 IP 后可双向传输，新版待复测。
 
 1.0.1 自动发现修复：
 - 新增真实 UDP 双实例自动发现测试，不使用手动地址登记。

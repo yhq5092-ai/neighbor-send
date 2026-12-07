@@ -1,6 +1,8 @@
 邻传实训项目
 
 本目录是完整的 Flutter 软件工程，目标平台为 Windows、Mac 桌面和 Android。
+当前 1.0.1 安装文件在 dist：Windows ZIP、Android APK、Mac ZIP。
+Windows 用户解压 ZIP 后运行 neighbor_send.exe，无需开发工具。
 先看 README.md 的“当前验证状态”和“本地运行”，不要把预览图片当作已安装的软件。
 
 Windows 构建：安装 Flutter 3.50.2、Visual Studio C++ 桌面工作负载。

@@ -18,7 +18,7 @@ try {
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
         if ($app.HasExited) { throw 'Windows application exited during launch verification' }
         try {
-            $info = Invoke-RestMethod 'http://127.0.0.1:53318/neighbor/v1/info' -TimeoutSec 2 -NoProxy
+            $info = Invoke-RestMethod 'http://127.0.0.1:53318/neighbor/v1/info' -TimeoutSec 2
             $owner = Get-NetTCPConnection -LocalPort 53318 -State Listen -ErrorAction Stop
             if ($info.app -eq 'neighbor-send' -and $owner.OwningProcess -contains $app.Id) {
                 $ready = $true

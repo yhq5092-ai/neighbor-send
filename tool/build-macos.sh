@@ -14,6 +14,9 @@ flutter test --reporter expanded
 flutter build macos --release
 app='build/macos/Build/Products/Release/NeighborSend.app'
 test -d "$app"
+# Refresh signatures after incremental Flutter asset changes.
+codesign --force --sign - "$app/Contents/Frameworks/App.framework"
+codesign --force --sign - --entitlements macos/Runner/Release.entitlements "$app"
 codesign --verify --deep --strict "$app"
 mkdir -p dist
 ditto -c -k --sequesterRsrc --keepParent "$app" dist/neighbor-send-macos.zip

@@ -22,7 +22,7 @@ Windows、macOS 桌面软件与 Android App，通过局域网双向传文件。F
 真实 Windows、macOS 与 Android 安装、发现、双向传输、系统文件操作仍需按 `docs/真机验收.csv` 逐项验收。
 `docs/previews` 是真实 Flutter 界面渲染，设备列表采用样例数据，不能代替真机截图。
 
-Android 发布 APK 已生成并通过签名、ZIP 完整性检查，详见 `dist/build-info.json`；尚未真机安装。Mac `.app` 已构建、验签并安装启动，本地接收服务已验证；Windows 运行包仍待 Windows 构建环境。
+Android 发布 APK 已生成并通过签名、ZIP 完整性检查，详见 `dist/build-info.json`；用户已实测旧版安卓与 Mac 双向手动 IP 传输，新版 1.0.1 待复测。Mac `.app` 已构建、验签并安装启动，本地接收服务已验证；Windows 1.0.1 运行包已由 GitHub Actions 生成，并在 Windows 环境通过原生启动及接收服务检查。
 
 ## 本地运行
 
@@ -54,7 +54,7 @@ bash tool/build-android.sh
 ```
 
 输出 `dist/neighbor-send-android.apk`。当前 release 构建使用调试密钥签名，仅供实训侧载测试；正式分发应使用自有签名密钥。
-未假定当前 Mac 能构建 Windows 二进制。仓库包含可手动触发的 GitHub Actions 三平台构建工作流；尚未推送或运行远程流水线。
+未假定当前 Mac 能构建 Windows 二进制。仓库包含可手动触发的 GitHub Actions 三平台构建工作流；已推送私有仓库并运行 Windows 云端构建。
 
 macOS 12+：已使用 Xcode 27.2 成功构建，安装到 `/Applications/NeighborSend.app`，本地接收服务响应正常。构建包支持 arm64 与 x86_64，尚需跨设备验收。
 

@@ -93,7 +93,7 @@ table(['层次','职责'], [
 ('平台层','Windows/Mac 文件目录和运行窗口；Android 多播锁及系统文档导出。'),
 ], [1.15,5.35])
 heading('四、设备发现与传输流程')
-para('UDP 多播组为 224.0.0.168，默认端口为 53318。设备广播自身信息，忽略自身消息；过期设备退出列表。手动连接通过 IPv4 查询信息并定时探测。')
+para('UDP 组播地址为 224.0.0.168，端口为 53318；同时广播并单播回应。1.0.1 增加私有 IPv4 的 /24 邻域探测作为兜底，并通过 HTTP 双向登记，一方连接后双方可见。完全隔离的设备仍需更换网络。')
 para('发送流程为：选文件并计算哈希 → 提交元数据 → 对方确认 → 上传并校验 → 保存文件与记录。60 秒未确认或连续 30 秒无进展时失败。')
 table(['接口（/neighbor/v1/ 下）','方法与用途'], [
 ('info','GET，读取设备与协议版本信息。'),
@@ -119,7 +119,7 @@ para('状态包括等待确认、传输中、已完成、已拒绝、已取消�
 
 # Page 4
 heading('六、测试与结果')
-para('测试环境：macOS，Flutter 3.50.2，Dart 3.14.2。静态分析无问题；18 项自动测试通过，包含 15 项核心测试和 3 种窗口宽度的界面测试。三实例六方向测试验证真实本机 HTTP 路由，不代表三种系统已通过真机验收。')
+para('测试环境：macOS，Flutter 3.50.2，Dart 3.14.2。静态分析无问题；22 项自动测试通过，包含 19 项核心与发现测试和 3 种窗口宽度的界面测试。三实例六方向测试验证真实本机 HTTP 路由，不代表三种系统已通过真机验收。')
 table(['测试组','覆盖场景','结果'], [
 ('双向与文件','双向、多文件、中文及空格文件名、空文件。','通过'),
 ('文件与记录','同名编号、不覆盖原文件、历史和设置重载。','通过'),
@@ -152,7 +152,7 @@ if image.exists():
     paragraph = doc.add_paragraph(); paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     paragraph.add_run().add_picture(str(image), width=Inches(2.1))
 para('图 2  手机布局渲染预览，采用样例设备数据。', 'Caption')
-para('本轮完成三端代码、构建脚本、测试与演示脚本。Android APK 和 Mac App 已构建并通过签名检查；Mac App 已安装启动，本地接收服务响应正常。Windows 运行包待 Windows 环境生成。提交前仍须完成跨设备验收、录制实操视频。AI 辅助方案、代码和测试，成员需理解并复核实现。')
+para('本轮完成三端代码、构建脚本、测试与演示脚本。Android APK 和 Mac App 已构建并通过签名检查；Mac App 已安装启动，本地接收服务响应正常。Windows 运行包通过 GitHub Actions 的 Windows 环境构建。提交前仍须完成跨设备验收、录制实操视频。AI 辅助方案、代码和测试，成员需理解并复核实现。')
 p=para('参考资料：');link(p,'Flutter Windows 开发要求','https://docs.flutter.dev/platform-integration/windows/setup');p.add_run('；');link(p,'Flutter macOS 构建与权限','https://docs.flutter.dev/platform-integration/macos/building');p.add_run('；');link(p,'LocalSend 通信协议','https://github.com/localsend/protocol');p.add_run('。')
 para('可继续改进的方向包括断点续传、前台服务支持的后台传输、文件夹传输和 HTTPS；这些能力不属于本次第一版已完成范围。')
 
