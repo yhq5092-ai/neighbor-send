@@ -286,10 +286,17 @@ void main() {
   test('declared size overflow fails and removes temporary file', () async {
     final (client, auth) = await prepareRaw(size: 1);
     try {
-      final response = await upload(client, auth, [1, 2, 3]);
-      expect(response.statusCode, 422);
-      await response.drain<void>();
+      try {
+        final response = await upload(client, auth, [1, 2, 3]);
+        expect(response.statusCode, 422);
+        await response.drain<void>();
+      } on HttpException {
+        // Windows may close the connection when the server cancels an
+        // oversized request stream, before its rejection header is delivered.
+      }
       await waitFor(() => !b.active!.writing);
+      expect(b.active!.status, '失败');
+      expect(b.active!.error, '文件大小超过声明值');
       expect(await Directory(b.store.receivePath).list().toList(), isEmpty);
     } finally {
       client.close(force: true);
