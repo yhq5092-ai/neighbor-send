@@ -405,7 +405,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 8),
           const Text(
-            '邻传 1.0.0 · 实训版',
+            '邻传 1.0.1 · 实训版',
             style: TextStyle(color: muted, fontSize: 12),
           ),
         ],
@@ -1079,14 +1079,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 18),
         const Text(
-          '邻传 1.0.0\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
+          '邻传 1.0.1\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
           style: TextStyle(color: muted, fontSize: 12, height: 1.8),
         ),
         TextButton(
           onPressed: () => showLicensePage(
             context: context,
             applicationName: '邻传',
-            applicationVersion: '1.0.0',
+            applicationVersion: '1.0.1',
           ),
           child: const Text('开源组件许可'),
         ),

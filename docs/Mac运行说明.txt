@@ -1,4 +1,4 @@
-邻传 1.0.0 — Mac 客户端
+邻传 1.0.1 — Mac 客户端
 
 目标：macOS 12 及以上。支持与 Windows、Android 双向互传。
 

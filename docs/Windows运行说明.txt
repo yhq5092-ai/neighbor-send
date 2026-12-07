@@ -1,4 +1,4 @@
-邻传 1.0.0 — Windows 运行说明
+邻传 1.0.1 — Windows 运行说明
 
 1. 将压缩包完整解压到本地目录，保留 data 文件夹和全部 DLL。
 2. 双击 neighbor_send.exe。
