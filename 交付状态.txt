@@ -1,0 +1,21 @@
+邻传 1.0.0 三端实现交付状态（2026-12-07）
+
+Android：已生成 neighbor-send-android.apk，已通过 APK 签名检查和 ZIP 完整性检查。
+支持 arm64-v8a、armeabi-v7a、x86_64，最低 Android 10（API 29）。
+发布构建使用实训侧载用调试密钥。尚未连接真实手机安装验收。
+
+Windows：完整平台工程和 tool/build-windows.ps1 已准备。
+当前 Mac 不能生成 Windows 原生运行包；需 Windows 环境或运行仓库内 CI。
+
+Mac：原生工程、图标、窗口、本地网络及文件夹用途说明、构建脚本已准备。
+plist、entitlements、项目结构、Swift 语法已检查。
+已使用 Xcode 27.2 生成 arm64/x86_64 通用 NeighborSend.app 并通过签名检查。
+已安装到 /Applications/NeighborSend.app 并打开，本地接收服务响应正常。
+分发包：dist/neighbor-send-macos.zip。真实跨设备互传仍待验收。
+
+软件检查：flutter analyze 无问题；18 项自动测试通过。
+新增三实例六方向路由测试为本机模拟，不等于三个系统已通过真机验收。
+1 GiB 本机真实 HTTP 传输及独立哈希校验通过，非 Wi-Fi 跨设备速度。
+
+文档：六页实训报告实现稿、三端真机验收表、5–6 分钟演示脚本已准备。
+下一步：生成 Windows 二进制，三台设备实际互传，填写验收表并录制视频。

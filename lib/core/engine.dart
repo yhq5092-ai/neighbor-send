@@ -1,0 +1,898 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'discovery.dart';
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+import 'models.dart';
+import 'store.dart';
+
+class NeighborEngine {
+  NeighborEngine(
+    this.store, {
+    this.port = 53318,
+    this.discoveryEnabled = true,
+    this.discoveryPort = 53318,
+    this.subnetDiscoveryEnabled = true,
+    this.confirmationTimeout = const Duration(seconds: 60),
+    this.idleTimeout = const Duration(seconds: 30),
+  });
+  final AppStore store;
+  final int port;
+  final bool discoveryEnabled;
+  final int discoveryPort;
+  final bool subnetDiscoveryEnabled;
+  final Duration confirmationTimeout;
+  final Duration idleTimeout;
+  final Set<String> _manualPeers = {};
+  final Set<String> _probing = {};
+  final Map<String, Peer> peers = {};
+  final Map<String, Transfer> _sessions = {};
+  final events = StreamController<void>.broadcast();
+  HttpServer? _server;
+  RawDatagramSocket? _udp;
+  Timer? _timer;
+  final List<InternetAddress> _discoveryAddresses = [];
+  final Set<HttpClient> _discoveryClients = {};
+  bool _scanning = false;
+  int _generation = 0;
+  DateTime _lastScan = DateTime.fromMillisecondsSinceEpoch(0);
+  HttpClient? _sendingClient;
+  Transfer? active;
+  Peer? _sendingPeer;
+  String? _remoteSession;
+  bool preparing = false;
+  bool running = false;
+  String? error;
+  String? discoveryError;
+  List<String> addresses = [];
+  int get actualPort => _server?.port ?? port;
+  String get kind => Platform.isAndroid ? 'mobile' : 'desktop';
+  DateTime _lastEmit = DateTime.fromMillisecondsSinceEpoch(0);
+
+  void changed({bool progress = false}) {
+    if (events.isClosed) return;
+    if (progress && DateTime.now().difference(_lastEmit).inMilliseconds < 100) {
+      return;
+    }
+    _lastEmit = DateTime.now();
+    events.add(null);
+  }
+
+  Map<String, dynamic> get info => {
+    'app': 'neighbor-send',
+    'version': 1,
+    'id': store.id,
+    'name': store.name,
+    'kind': kind,
+    'port': actualPort,
+  };
+  bool get busy =>
+      preparing ||
+      _sendingClient != null ||
+      (active != null && (!active!.terminal || active!.writing));
+
+  Future<void> start() async {
+    if (running) return;
+    _generation++;
+    try {
+      _server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+      _server!.idleTimeout = const Duration(seconds: 35);
+      _server!.listen((request) {
+        unawaited(_handle(request));
+      });
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+      );
+      addresses = interfaces
+          .expand((i) => i.addresses)
+          .map((a) => a.address)
+          .toList();
+      running = true;
+      error = null;
+      if (discoveryEnabled) {
+        await _startDiscovery(interfaces);
+        if (subnetDiscoveryEnabled) unawaited(discoverLocal());
+      }
+      _timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        _tick();
+      });
+    } catch (e) {
+      await _server?.close(force: true);
+      _server = null;
+      running = false;
+      error = '无法启动接收服务（端口 $port）：$e';
+    }
+    changed();
+  }
+
+  Future<void> _startDiscovery(List<NetworkInterface> interfaces) async {
+    try {
+      _udp = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        discoveryPort,
+        reuseAddress: true,
+        reusePort: !Platform.isWindows,
+      );
+      _udp!.broadcastEnabled = true;
+      _udp!.multicastHops = 1;
+      _discoveryAddresses
+        ..clear()
+        ..addAll(interfaces.expand((i) => i.addresses));
+      discoveryError = null;
+      var joined = false;
+      for (final interface in interfaces) {
+        try {
+          _udp!.joinMulticast(InternetAddress('224.0.0.168'), interface);
+          joined = true;
+        } catch (_) {
+          /* Try other interfaces. */
+        }
+      }
+      if (!joined) discoveryError = '组播不可用，正在使用广播与局域网探测。';
+      _udp!.listen(
+        (event) {
+          if (event != RawSocketEvent.read) return;
+          Datagram? datagram;
+          while ((datagram = _udp!.receive()) != null) {
+            try {
+              final data =
+                  jsonDecode(utf8.decode(datagram!.data))
+                      as Map<String, dynamic>;
+              final peer = _parsePeer(data, datagram.address.address);
+              if (peer.id != store.id) {
+                peers[peer.id] = peer;
+                if (data['announce'] == true) {
+                  _sendAnnouncement(
+                    datagram.address,
+                    datagram.port,
+                    reply: true,
+                  );
+                }
+                changed();
+              }
+            } catch (_) {
+              /* Ignore unrelated / malformed datagrams. */
+            }
+          }
+        },
+        onError: (Object e) {
+          discoveryError = '自动发现不可用，请使用手动连接：$e';
+          changed();
+        },
+      );
+      _announce();
+    } catch (e) {
+      discoveryError = '自动发现不可用，请使用手动连接：$e';
+    }
+  }
+
+  void _sendAnnouncement(InternetAddress host, int port, {bool reply = false}) {
+    try {
+      _udp?.send(
+        utf8.encode(jsonEncode({...info, 'announce': !reply})),
+        host,
+        port,
+      );
+    } catch (_) {
+      // Other discovery paths remain available on restricted networks.
+    }
+  }
+
+  void _announce() {
+    final socket = _udp;
+    if (socket == null) return;
+    for (final address in _discoveryAddresses) {
+      try {
+        // IP_MULTICAST_IF takes a native IPv4 address, not an interface index.
+        // Dart's deprecated multicastInterface setter is not implemented.
+        socket.setRawOption(
+          RawSocketOption(
+            RawSocketOption.levelIPv4,
+            Platform.isLinux || Platform.isAndroid ? 32 : 9,
+            address.rawAddress,
+          ),
+        );
+        _sendAnnouncement(InternetAddress('224.0.0.168'), discoveryPort);
+      } catch (_) {}
+    }
+    _sendAnnouncement(InternetAddress('255.255.255.255'), discoveryPort);
+    for (final host in localBroadcasts(addresses)) {
+      _sendAnnouncement(InternetAddress(host), discoveryPort);
+    }
+  }
+
+  /// Bounded unicast fallback for Wi-Fi that filters multicast and broadcast.
+  /// Only the local private /24 neighborhoods and this app's port are probed.
+  Future<void> discoverLocal({List<String>? hosts, int port = 53318}) async {
+    if (!running || _scanning) return;
+    _scanning = true;
+    _lastScan = DateTime.now();
+    final generation = _generation;
+    final candidates = (hosts ?? localCandidates(addresses)).iterator;
+    Future<void> worker() async {
+      while (running && generation == _generation && candidates.moveNext()) {
+        final host = candidates.current;
+        if (addresses.contains(host)) continue;
+        if (peers.values.any(
+          (peer) => peer.host == host && peer.port == port,
+        )) {
+          continue;
+        }
+        final client = HttpClient()
+          ..connectionTimeout = const Duration(milliseconds: 450);
+        _discoveryClients.add(client);
+        try {
+          await connect(
+            host,
+            port: port,
+            client: client,
+          ).timeout(const Duration(milliseconds: 1100));
+        } catch (_) {
+          // Most addresses have no NeighborSend server.
+        } finally {
+          client.close(force: true);
+          _discoveryClients.remove(client);
+        }
+      }
+    }
+
+    try {
+      await Future.wait(List.generate(16, (_) => worker()));
+    } finally {
+      _scanning = false;
+    }
+  }
+
+  void refresh() {
+    unawaited(_refreshInterfaces());
+  }
+
+  Future<void> _refreshInterfaces() async {
+    try {
+      final interfaces = await NetworkInterface.list(
+        type: InternetAddressType.IPv4,
+      );
+      if (!running) return;
+      addresses = interfaces
+          .expand((i) => i.addresses)
+          .map((a) => a.address)
+          .toList();
+      _discoveryAddresses
+        ..clear()
+        ..addAll(interfaces.expand((i) => i.addresses));
+      final socket = _udp;
+      if (socket != null) {
+        for (final interface in interfaces) {
+          try {
+            socket.joinMulticast(InternetAddress('224.0.0.168'), interface);
+          } catch (_) {
+            /* Existing membership or an unavailable interface. */
+          }
+        }
+      }
+      _announce();
+      if (discoveryEnabled && subnetDiscoveryEnabled) {
+        unawaited(discoverLocal());
+      }
+    } catch (_) {
+      discoveryError = '无法刷新网络地址，请检查 Wi-Fi 后重试。';
+    }
+    changed();
+  }
+
+  void _tick() {
+    peers.removeWhere(
+      (_, peer) =>
+          !_manualPeers.contains(peer.id) &&
+          DateTime.now().difference(peer.seen).inSeconds > 16,
+    );
+    _announce();
+    if (discoveryEnabled &&
+        subnetDiscoveryEnabled &&
+        DateTime.now().difference(_lastScan).inSeconds >= 30) {
+      unawaited(discoverLocal());
+    }
+    _sessions.removeWhere(
+      (_, transfer) =>
+          transfer.terminal &&
+          !transfer.writing &&
+          DateTime.now().difference(transfer.activity).inSeconds > 120,
+    );
+    for (final id in _manualPeers.toList()) {
+      final peer = peers[id];
+      if (peer != null &&
+          !_probing.contains(id) &&
+          DateTime.now().difference(peer.seen).inSeconds >= 8) {
+        _probing.add(id);
+        unawaited(_probeManual(peer));
+      }
+    }
+    final transfer = active;
+    if (transfer != null && !transfer.terminal) {
+      final seconds = DateTime.now().difference(transfer.activity).inSeconds;
+      if ((transfer.status == '等待确认' &&
+              seconds >= confirmationTimeout.inSeconds) ||
+          (transfer.status == '传输中' && seconds >= idleTimeout.inSeconds)) {
+        _finish(transfer, '失败', '等待确认或传输超时，请重新发送');
+        if (!transfer.incoming) _sendingClient?.close(force: true);
+      }
+    }
+    changed();
+  }
+
+  Peer _parsePeer(Map<String, dynamic> data, String host) {
+    if (data['app'] != 'neighbor-send' ||
+        data['version'] != 1 ||
+        data['id'] is! String ||
+        data['name'] is! String ||
+        data['port'] is! int ||
+        data['port'] < 1 ||
+        data['port'] > 65535) {
+      throw const FormatException('目标不是兼容的邻传设备');
+    }
+    return Peer(
+      id: data['id'],
+      name: (data['name'] as String).substring(
+        0,
+        (data['name'] as String).length.clamp(0, 80),
+      ),
+      host: host,
+      port: data['port'],
+      kind: data['kind'] == 'mobile' ? 'mobile' : 'desktop',
+    );
+  }
+
+  Future<Peer> connect(
+    String host, {
+    int port = 53318,
+    HttpClient? client,
+  }) async {
+    final generation = _generation;
+    final address = InternetAddress.tryParse(host.trim());
+    if (address == null ||
+        address.type != InternetAddressType.IPv4 ||
+        port < 1 ||
+        port > 65535) {
+      throw const FormatException('请输入有效的 IPv4 地址和端口');
+    }
+    final probe = Peer(
+      id: '',
+      name: '',
+      host: address.address,
+      port: port,
+      kind: 'desktop',
+    );
+    Map<String, dynamic> data;
+    try {
+      data = await _json(probe, 'register', body: info, client: client);
+    } on HttpException {
+      // An older client still exposes its info endpoint.
+      data = await _json(probe, 'info', client: client);
+    }
+    if (!running || generation != _generation) {
+      throw const HttpException('接收服务已停止');
+    }
+    final peer = _parsePeer(data, address.address);
+    if (peer.id == store.id) throw const FormatException('这是本机地址，请填写另一台设备的地址');
+    peers[peer.id] = peer;
+    _manualPeers.add(peer.id);
+    changed();
+    return peer;
+  }
+
+  Future<void> _probeManual(Peer peer) async {
+    final generation = _generation;
+    try {
+      final data = await _json(peer, 'register', body: info);
+      if (!running || generation != _generation) return;
+      final fresh = _parsePeer(data, peer.host);
+      if (fresh.id != peer.id) throw const FormatException('设备身份改变');
+      peers[peer.id] = fresh;
+    } catch (_) {
+      peers.remove(peer.id);
+      _manualPeers.remove(peer.id);
+    } finally {
+      _probing.remove(peer.id);
+      changed();
+    }
+  }
+
+  Future<Map<String, dynamic>> _readJson(HttpRequest request) async {
+    var count = 0;
+    final bytes = <int>[];
+    await for (final chunk in request.timeout(const Duration(seconds: 30))) {
+      count += chunk.length;
+      if (count > 1024 * 1024) throw const FormatException('请求信息过大');
+      bytes.addAll(chunk);
+    }
+    return jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+  }
+
+  Future<void> _respond(
+    HttpResponse response,
+    int status,
+    Map<String, dynamic> data,
+  ) async {
+    response.statusCode = status;
+    response.headers.contentType = ContentType.json;
+    response.write(jsonEncode(data));
+    await response.close();
+  }
+
+  Transfer _authorized(HttpRequest request) {
+    final transfer = _sessions[request.uri.queryParameters['session']];
+    if (transfer == null ||
+        !transfer.incoming ||
+        request.uri.queryParameters['session'] != transfer.id ||
+        request.uri.queryParameters['token'] != transfer.token ||
+        request.connectionInfo?.remoteAddress.address !=
+            transfer.remoteAddress) {
+      throw const HttpException('传输会话无效');
+    }
+    return transfer;
+  }
+
+  Future<void> _handle(HttpRequest request) async {
+    try {
+      final route = request.uri.path;
+      if (route == '/neighbor/v1/info' && request.method == 'GET') {
+        await _respond(request.response, 200, info);
+        return;
+      }
+      if (route == '/neighbor/v1/register' && request.method == 'POST') {
+        final data = await _readJson(request);
+        final source = _parsePeer(
+          data,
+          request.connectionInfo!.remoteAddress.address,
+        );
+        if (source.id != store.id && running) {
+          peers[source.id] = source;
+          _manualPeers.add(source.id);
+          changed();
+        }
+        await _respond(request.response, 200, info);
+        return;
+      }
+      if (route == '/neighbor/v1/prepare' && request.method == 'POST') {
+        if (busy) {
+          await _respond(request.response, 409, {'error': '对方正在处理另一批文件'});
+          return;
+        }
+        final data = await _readJson(request);
+        // Recheck after awaiting request body: two prepares may arrive together.
+        if (busy) {
+          await _respond(request.response, 409, {'error': '对方正在处理另一批文件'});
+          return;
+        }
+        final source = _parsePeer(
+          data['sender'] as Map<String, dynamic>,
+          request.connectionInfo!.remoteAddress.address,
+        );
+        peers[source.id] = source;
+        _manualPeers.add(source.id);
+        final rawFiles = data['files'] as List;
+        if (rawFiles.isEmpty || rawFiles.length > 200) {
+          throw const FormatException('每批支持 1–200 个文件');
+        }
+        final files = rawFiles
+            .map((f) => FileOffer.fromJson(f as Map<String, dynamic>))
+            .toList();
+        if (files.map((f) => f.id).toSet().length != files.length) {
+          throw const FormatException('文件标识重复');
+        }
+        final transfer = Transfer(
+          id: newId(),
+          peerName: source.name,
+          incoming: true,
+          files: files,
+          remoteAddress: source.host,
+        );
+        active = transfer;
+        if (_sessions.length >= 128) _sessions.remove(_sessions.keys.first);
+        _sessions[transfer.id] = transfer;
+        changed();
+        await _respond(request.response, 200, {
+          'session': transfer.id,
+          'token': transfer.token,
+        });
+        return;
+      }
+      if (route == '/neighbor/v1/decision' && request.method == 'GET') {
+        final transfer = _authorized(request);
+        await _respond(request.response, 200, {
+          'status': transfer.status,
+          'error': transfer.error,
+        });
+        return;
+      }
+      if (route == '/neighbor/v1/cancel' && request.method == 'POST') {
+        final transfer = _authorized(request);
+        if (!transfer.terminal) _finish(transfer, '已取消', '发送方取消了传输');
+        await _respond(request.response, 200, {'ok': true});
+        return;
+      }
+      if (route == '/neighbor/v1/upload' && request.method == 'POST') {
+        await _receive(request, _authorized(request));
+        return;
+      }
+      await _respond(request.response, 404, {'error': '接口不存在'});
+    } catch (e) {
+      try {
+        await _respond(request.response, e is HttpException ? 403 : 400, {
+          'error': e is FormatException ? e.message : '请求无效或连接中断',
+        });
+      } catch (_) {
+        /* Connection already closed. */
+      }
+    }
+  }
+
+  Future<void> accept() async {
+    final transfer = active;
+    if (transfer == null || !transfer.incoming || transfer.status != '等待确认') {
+      return;
+    }
+    try {
+      final directory = Directory(store.receivePath);
+      await directory.create(recursive: true);
+      // Reject/timeout can happen while the directory is being created.
+      if (transfer.terminal) return;
+      transfer.directory = directory;
+      transfer.status = '传输中';
+      transfer.started = DateTime.now();
+      transfer.activity = DateTime.now();
+      changed();
+    } catch (e) {
+      _finish(transfer, '失败', '接收目录不可写：$e');
+    }
+  }
+
+  void reject() {
+    final transfer = active;
+    if (transfer != null && transfer.incoming && transfer.status == '等待确认') {
+      _finish(transfer, '已拒绝');
+    }
+  }
+
+  Future<void> _receive(HttpRequest request, Transfer transfer) async {
+    if (transfer.status != '传输中' || transfer.writing) {
+      await _respond(request.response, 409, {'error': '当前不能接收文件'});
+      return;
+    }
+    final fileId = request.uri.queryParameters['file'];
+    final found = transfer.files.where(
+      (f) => f.id == fileId && !transfer.uploaded.contains(f.id),
+    );
+    if (found.isEmpty) {
+      await _respond(request.response, 400, {'error': '文件不在本次传输列表中'});
+      return;
+    }
+    final offer = found.first;
+    final temp = File(
+      p.join(
+        transfer.directory!.path,
+        '.neighbor-${transfer.id}-${offer.id}.part',
+      ),
+    );
+    IOSink? sink;
+    transfer.writing = true;
+    var received = 0;
+    try {
+      transfer.current = offer.name;
+      transfer.activity = DateTime.now();
+      changed();
+      sink = temp.openWrite();
+      await for (final chunk in request.timeout(const Duration(seconds: 30))) {
+        if (transfer.terminal) throw const HttpException('传输已结束');
+        received += chunk.length;
+        if (received > offer.size) throw const FormatException('文件大小超过声明值');
+        sink.add(chunk);
+        // Bound queued disk writes and surface disk-full errors promptly.
+        await sink.flush();
+        transfer.bytes += chunk.length;
+        transfer.activity = DateTime.now();
+        changed(progress: true);
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      if (transfer.terminal) throw const HttpException('传输已结束');
+      if (received != offer.size) throw const FormatException('文件大小不一致');
+      // Keep the sender waiting while computing the streaming checksum.
+      final digest = await sha256
+          .bind(
+            temp.openRead().map((chunk) {
+              transfer.activity = DateTime.now();
+              return chunk;
+            }),
+          )
+          .first;
+      if (digest.toString() != offer.hash) {
+        throw const FormatException('SHA-256 校验不一致');
+      }
+      if (transfer.terminal) throw const HttpException('传输已结束');
+      final destination = uniquePath(transfer.directory!, offer.name);
+      await temp.rename(destination);
+      transfer.paths.add(destination);
+      transfer.uploaded.add(offer.id);
+      transfer.completed++;
+      transfer.activity = DateTime.now();
+      if (transfer.completed == transfer.files.length) _finish(transfer, '已完成');
+      changed();
+      await _respond(request.response, 200, {
+        'ok': true,
+        'sha256': digest.toString(),
+      });
+    } catch (e) {
+      if (!transfer.terminal) {
+        _finish(transfer, '失败', e is FormatException ? e.message : '接收失败：$e');
+      }
+      try {
+        await _respond(request.response, 422, {
+          'error': transfer.error ?? '传输已取消',
+        });
+      } catch (_) {}
+    } finally {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        if (await temp.exists()) await temp.delete();
+      } catch (_) {}
+      transfer.writing = false;
+      changed();
+    }
+  }
+
+  Future<Map<String, dynamic>> _json(
+    Peer peer,
+    String route, {
+    Map<String, dynamic>? body,
+    Map<String, String>? query,
+    HttpClient? client,
+  }) async {
+    final ownClient = client == null;
+    final http = client ?? HttpClient();
+    http.connectionTimeout ??= const Duration(seconds: 8);
+    http.findProxy = (_) => 'DIRECT';
+    try {
+      final request = await http
+          .openUrl(
+            body == null ? 'GET' : 'POST',
+            peer.uri(route).replace(queryParameters: query),
+          )
+          .timeout(const Duration(seconds: 10));
+      if (body != null) {
+        request.headers.contentType = ContentType.json;
+        request.write(jsonEncode(body));
+      }
+      final response = await request.close().timeout(
+        const Duration(seconds: 30),
+      );
+      final bytes = <int>[];
+      await for (final chunk in response.timeout(const Duration(seconds: 30))) {
+        if (bytes.length + chunk.length > 1024 * 1024) {
+          throw const FormatException('响应信息过大');
+        }
+        bytes.addAll(chunk);
+      }
+      final data = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      if (response.statusCode != 200) {
+        throw HttpException(
+          data['error']?.toString() ?? '连接失败：${response.statusCode}',
+        );
+      }
+      return data;
+    } finally {
+      if (ownClient) http.close(force: true);
+    }
+  }
+
+  Future<void> send(Peer peer, List<File> files) async {
+    if (!running) throw const HttpException('请先启动本机接收服务');
+    if (busy) throw const HttpException('请先结束当前传输');
+    if (files.isEmpty || files.length > 200) {
+      throw const FormatException('每批支持 1–200 个文件');
+    }
+    preparing = true;
+    changed();
+    final offers = <FileOffer>[];
+    Transfer? transfer;
+    try {
+      for (final file in files) {
+        final digest = await sha256.bind(file.openRead()).first;
+        offers.add(
+          FileOffer(
+            id: newId(),
+            name: safeName(p.basename(file.path)),
+            size: await file.length(),
+            hash: digest.toString(),
+          ),
+        );
+      }
+      transfer = Transfer(
+        id: newId(),
+        peerName: peer.name,
+        incoming: false,
+        files: offers,
+      );
+      active = transfer;
+      preparing = false;
+      changed();
+      final http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+      http.findProxy = (_) => 'DIRECT';
+      _sendingClient = http;
+      _sendingPeer = peer;
+      final prepared = await _json(
+        peer,
+        'prepare',
+        body: {'sender': info, 'files': offers.map((f) => f.toJson()).toList()},
+        client: http,
+      );
+      _remoteSession = prepared['session'] as String;
+      _sendingToken = prepared['token'] as String;
+      final query = {
+        'session': _remoteSession!,
+        'token': prepared['token'] as String,
+      };
+      final deadline = DateTime.now().add(confirmationTimeout);
+      while (true) {
+        if (transfer.cancelled) {
+          await _notifyCancel(peer, query);
+          return;
+        }
+        final decision = await _json(
+          peer,
+          'decision',
+          query: query,
+          client: http,
+        );
+        if (decision['status'] == '传输中') break;
+        if (decision['status'] != '等待确认') {
+          _finish(
+            transfer,
+            decision['status'] == '已拒绝'
+                ? '已拒绝'
+                : decision['status'] == '已取消'
+                ? '已取消'
+                : '失败',
+            decision['error'] as String?,
+          );
+          return;
+        }
+        if (DateTime.now().isAfter(deadline)) {
+          throw const HttpException('对方未确认接收，已超时');
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
+      transfer.status = '传输中';
+      transfer.started = DateTime.now();
+      transfer.activity = DateTime.now();
+      changed();
+      for (var i = 0; i < files.length; i++) {
+        if (transfer.cancelled) return;
+        transfer.current = offers[i].name;
+        changed();
+        final request = await http
+            .postUrl(
+              peer
+                  .uri('upload')
+                  .replace(queryParameters: {...query, 'file': offers[i].id}),
+            )
+            .timeout(const Duration(seconds: 10));
+        request.contentLength = offers[i].size;
+        request.headers.contentType = ContentType.binary;
+        await request.addStream(
+          files[i].openRead().map((chunk) {
+            if (transfer!.cancelled) throw const HttpException('传输已取消');
+            transfer.bytes += chunk.length;
+            transfer.activity = DateTime.now();
+            changed(progress: true);
+            return chunk;
+          }),
+        );
+        final response = await request.close().timeout(
+          const Duration(seconds: 30),
+        );
+        final result = await utf8.decoder
+            .bind(response)
+            .join()
+            .timeout(const Duration(seconds: 30));
+        if (response.statusCode != 200) {
+          final data = jsonDecode(result) as Map<String, dynamic>;
+          throw HttpException(data['error']?.toString() ?? '对方接收失败');
+        }
+        final receipt = jsonDecode(result) as Map<String, dynamic>;
+        if (receipt['ok'] != true || receipt['sha256'] != offers[i].hash) {
+          throw const FormatException('接收方返回的文件校验结果不一致');
+        }
+        transfer.completed++;
+        changed();
+      }
+      _finish(transfer, '已完成');
+    } catch (e) {
+      if (transfer == null) {
+        rethrow;
+      }
+      if (!transfer.terminal) _finish(transfer, '失败', '发送失败：$e');
+      if (_remoteSession != null && _sendingToken != null) {
+        await _notifyCancel(peer, {
+          'session': _remoteSession!,
+          'token': _sendingToken!,
+        });
+      }
+    } finally {
+      preparing = false;
+      _sendingClient?.close(force: true);
+      _sendingClient = null;
+      _sendingPeer = null;
+      _remoteSession = null;
+      _sendingToken = null;
+      changed();
+    }
+  }
+
+  Future<void> _notifyCancel(Peer peer, Map<String, String> query) async {
+    try {
+      await _json(peer, 'cancel', query: query, body: {});
+    } catch (_) {}
+  }
+
+  void cancel() {
+    final transfer = active;
+    if (transfer == null || transfer.terminal) return;
+    transfer.cancelled = true;
+    final peer = _sendingPeer;
+    if (peer != null && _remoteSession != null) {
+      // The token lives in the sending session query; closing the connection also
+      // makes an in-flight receiver fail and clean up its temporary file.
+      unawaited(_cancelRemote(peer, transfer));
+    }
+    // If prepare has not answered, keep its connection long enough to obtain
+    // the receiver-issued token, then cancel that exact session in send().
+    if (_remoteSession != null) _sendingClient?.close(force: true);
+    _finish(transfer, '已取消');
+  }
+
+  String? _sendingToken;
+  Future<void> _cancelRemote(Peer peer, Transfer transfer) async {
+    if (_sendingToken != null) {
+      await _notifyCancel(peer, {
+        'session': _remoteSession!,
+        'token': _sendingToken!,
+      });
+    }
+  }
+
+  void _finish(Transfer transfer, String status, [String? error]) {
+    if (transfer.recorded) return;
+    transfer.status = status;
+    transfer.activity = DateTime.now();
+    transfer.error = error;
+    if (status != '已完成') transfer.cancelled = true;
+    transfer.recorded = true;
+    store.history.insert(0, transfer.record());
+    if (store.history.length > 200) {
+      store.history.removeRange(200, store.history.length);
+    }
+    unawaited(store.save());
+    changed();
+  }
+
+  Future<void> stop() async {
+    cancel();
+    running = false;
+    _generation++;
+    for (final client in _discoveryClients.toList()) {
+      client.close(force: true);
+    }
+    _timer?.cancel();
+    _udp?.close();
+    _udp = null;
+    await _server?.close(force: true);
+    _server = null;
+    running = false;
+    changed();
+  }
+}

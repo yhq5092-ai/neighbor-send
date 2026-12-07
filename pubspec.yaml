@@ -1,0 +1,22 @@
+name: neighbor_send
+description: 邻传：Windows、macOS 与 Android 局域网文件互传软件。
+publish_to: none
+version: 1.0.1+2
+environment:
+  sdk: '>=3.8.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  crypto: ^3.0.6
+  file_picker: ^10.3.3
+  path: ^1.9.1
+  path_provider: ^2.1.5
+  open_filex: ^4.7.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+flutter:
+  uses-material-design: true

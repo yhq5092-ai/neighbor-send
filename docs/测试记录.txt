@@ -1,0 +1,43 @@
+邻传 1.0.0 自动检查记录
+日期：2026-12-07
+环境：macOS，Flutter 3.50.2，Dart 3.14.2
+
+1. flutter analyze
+结果：No issues found。
+
+2. flutter test --reporter expanded
+结果：18 项全部通过。
+核心测试 15 项：双向真实 HTTP 传输（中文/空格/空文件）、重名及持久化、
+拒绝后重发、发送方取消、错误校验值清理、令牌与路径约束、大小超额清理、
+忙碌时拒绝第二批、8 MiB 二进制、确认及空闲超时、存储目录不可写、
+上传途中 TCP 断连清理、连续批次的拒绝状态保留、Windows 保留名称及无效元数据、三客户端六方向路由。
+界面测试 3 项：1280×800、390×844、320×640，覆盖导航和接收确认。
+
+3. dart run tool/smoke_transfer.dart 1024
+数据量：1,073,741,824 字节（1 GiB）。
+方式：两个生产引擎实例，通过真实本机 HTTP 回环连接发送；独立核对哈希。
+传输流程耗时：13,042 ms（含流程中的校验，不是跨设备 Wi-Fi 性能数据）。
+SHA-256：e18e3f358b46eae9266ac36a5ff6347f6bf09711dff389597f237d5fe83111d8
+结果：通过。峰值内存未测。
+
+最终引擎补充检查：8 MiB 本机 HTTP 传输 562 ms，通过独立哈希校验。
+
+4. Flutter 界面渲染
+桌面和手机预览成功；已检查中文、图标、导航与设备列表。
+设备列表为样例数据；不作为 Windows、Mac 或 Android 真机运行证据。
+三实例测试为本机进程模拟六方向路由，不代表三种真实操作系统已验收。
+
+5. 发布与实测边界
+Windows 二进制需要 Windows 构建环境，当前 Mac 未生成 Windows 发布包。
+Android 构建状态见 dist/交付状态.txt。
+真机安装、权限、多播发现、系统文件打开导出、实际 Wi-Fi 双向传输、
+断网与防火墙、手机后台行为，均以真机验收.csv 的后续实际记录为准。
+
+Mac 工程的 plist、entitlements、Xcode project 已通过 plutil 语法检查。
+Mac 已使用 Xcode 27.2 完成发布构建，arm64/x86_64 通用二进制签名验证通过。
+安装到 /Applications/NeighborSend.app 并启动，127.0.0.1:53318/neighbor/v1/info 返回正常。
+Mac 系统文件选择、真实跨设备传输与本地网络发现仍需人工验收。
+
+Android 发布构建成功：APK 1.0.0，minSdk 29，targetSdk 36。
+包含 arm64-v8a、armeabi-v7a、x86_64；APK v2 签名验证通过，ZIP 内容校验通过。
+随后 Gradle 离线 assembleRelease 重建成功。尚未真机安装、打开或传输验收。

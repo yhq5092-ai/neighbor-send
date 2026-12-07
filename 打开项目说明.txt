@@ -1,0 +1,23 @@
+邻传实训项目
+
+本目录是完整的 Flutter 软件工程，目标平台为 Windows、Mac 桌面和 Android。
+先看 README.md 的“当前验证状态”和“本地运行”，不要把预览图片当作已安装的软件。
+
+Windows 构建：安装 Flutter 3.50.2、Visual Studio C++ 桌面工作负载。
+在本目录运行 tool/build-windows.ps1，得到完整 Windows 运行包。
+建议将项目放在 C:\Projects\neighbor-send 等英文路径下，避免第三方构建工具的中文路径限制。
+
+Mac 构建：安装完整 Xcode 和 Flutter 3.50.2。
+执行 bash tool/build-macos.sh，得到含 NeighborSend.app 的分发包。
+当前 Mac 已安装 Xcode 27.2，邻传已构建并安装到 /Applications/NeighborSend.app。
+
+Android 构建：安装 Flutter 3.50.2、JDK 21、Android SDK。
+执行 bash tool/build-android.sh；已有 APK 则直接复制到手机侧载安装。
+
+实训材料都在 docs：
+- 邻传实训报告_待真机验收.docx：可编辑的报告实现稿。
+- 真机验收.csv：需要在 Windows 电脑与安卓手机上填写的实际结果。
+- 演示脚本.txt：约 5 分钟的真实操作录制流程。
+- 测试记录.txt、大文件测试.json：本机已完成检查的证据与边界。
+
+最终还需要完成实际设备互传验收、录制演示视频、补充姓名与真机数据。

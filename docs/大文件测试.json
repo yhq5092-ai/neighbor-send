@@ -1,0 +1,10 @@
+{
+  "date": "2026-12-07",
+  "transport": "real HTTP over loopback",
+  "platform": "macos",
+  "bytes": 1073741824,
+  "elapsedMsIncludingChecksums": 13042,
+  "sha256": "e18e3f358b46eae9266ac36a5ff6347f6bf09711dff389597f237d5fe83111d8",
+  "status": "passed",
+  "limitation": "本机双实例验证，不是 Windows 与 Android 真机性能数据；未测峰值内存。"
+}

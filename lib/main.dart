@@ -1,0 +1,1137 @@
+import 'dart:async';
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
+// Keep the standard import for compatibility with Flutter 3.38+ projects.
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:open_filex/open_filex.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'core/engine.dart';
+import 'core/models.dart';
+import 'core/store.dart';
+
+const navy = Color(0xFF18364A);
+const blue = Color(0xFF176BE8);
+const canvas = Color(0xFFF3F6FA);
+const muted = Color(0xFF647687);
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  try {
+    final support = await getApplicationSupportDirectory();
+    final documents = await getApplicationDocumentsDirectory();
+    final downloads = Platform.isAndroid ? null : await getDownloadsDirectory();
+    final store = AppStore(Directory(p.join(support.path, 'neighbor-send')));
+    await store.load(p.join((downloads ?? documents).path, '邻传接收'));
+    final engine = NeighborEngine(store);
+    await engine.start();
+    runApp(NeighborApp(engine: engine));
+  } catch (e) {
+    runApp(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(child: SelectableText('邻传启动失败\n$e\n请检查应用存储权限后重新启动。')),
+        ),
+      ),
+    );
+  }
+}
+
+class NeighborApp extends StatelessWidget {
+  const NeighborApp({super.key, required this.engine, this.fontFamily});
+  final NeighborEngine engine;
+  final String? fontFamily;
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    title: '邻传',
+    debugShowCheckedModeBanner: false,
+    locale: const Locale('zh', 'CN'),
+    supportedLocales: const [Locale('zh', 'CN')],
+    // ignore: deprecated_member_use
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
+    theme: ThemeData(
+      useMaterial3: true,
+      scaffoldBackgroundColor: canvas,
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: blue,
+        primary: blue,
+        surface: Colors.white,
+        onSurface: navy,
+      ),
+      fontFamily: fontFamily ?? (Platform.isWindows ? 'Microsoft YaHei' : null),
+      appBarTheme: const AppBarTheme(
+        backgroundColor: canvas,
+        foregroundColor: navy,
+        scrolledUnderElevation: 0,
+      ),
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationTheme(
+        filled: true,
+        fillColor: canvas,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(12),
+          borderSide: BorderSide.none,
+        ),
+      ),
+    ),
+    home: Home(engine: engine),
+  );
+}
+
+class Home extends StatefulWidget {
+  const Home({super.key, required this.engine});
+  final NeighborEngine engine;
+  @override
+  State<Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<Home> with WidgetsBindingObserver {
+  NeighborEngine get engine => widget.engine;
+  int page = 0;
+  bool picking = false;
+  bool backgroundPaused = false;
+  String? _offeredSession;
+  StreamSubscription<void>? _incomingListener;
+  List<File> selected = [];
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _incomingListener = engine.events.stream.listen((_) {
+      final transfer = engine.active;
+      if (transfer != null &&
+          transfer.incoming &&
+          transfer.status == '等待确认' &&
+          transfer.id != _offeredSession) {
+        _offeredSession = transfer.id;
+        if (mounted) setState(() => page = 0);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_incomingListener?.cancel());
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!Platform.isAndroid || picking) return;
+    // v1 is explicitly foreground-only: finish predictably instead of reporting
+    // success for a transfer the OS may suspend halfway through.
+    if (state == AppLifecycleState.paused) {
+      backgroundPaused = true;
+      engine.cancel();
+    } else if (state == AppLifecycleState.resumed && backgroundPaused) {
+      backgroundPaused = false;
+      engine.refresh();
+    }
+  }
+
+  void message(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  Future<void> guard(Future<void> Function() action) async {
+    try {
+      await action();
+    } catch (e) {
+      message(
+        e
+            .toString()
+            .replaceFirst('HttpException: ', '')
+            .replaceFirst('FormatException: ', ''),
+      );
+    }
+  }
+
+  Future<void> pickFiles() async {
+    picking = true;
+    await guard(() async {
+      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
+      if (!mounted || result == null) return;
+      final files = result.files
+          .where((f) => f.path != null)
+          .map((f) => File(f.path!))
+          .toList();
+      if (files.length > 200) {
+        message('每批最多发送 200 个文件');
+        return;
+      }
+      setState(() {
+        selected = files;
+      });
+    });
+    picking = false;
+  }
+
+  Future<void> manualConnect() async {
+    final host = TextEditingController();
+    final port = TextEditingController(text: '53318');
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('手动连接'),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('在另一台设备的设置中找到 IPv4 地址。'),
+              const SizedBox(height: 16),
+              TextField(
+                controller: host,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: '对方 IPv4 地址',
+                  hintText: '192.168.1.8',
+                ),
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: port,
+                decoration: const InputDecoration(labelText: '端口'),
+                keyboardType: TextInputType.number,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('连接'),
+          ),
+        ],
+      ),
+    );
+    if (result == true) {
+      await guard(() async {
+        await engine.connect(host.text, port: int.tryParse(port.text) ?? 0);
+        message('已连接设备');
+      });
+    }
+    // Controllers are disposed after the dialog route finishes its exit animation.
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    host.dispose();
+    port.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => StreamBuilder<void>(
+    stream: engine.events.stream,
+    builder: (context, _) {
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final wide = constraints.maxWidth >= 760;
+          return PopScope(
+            canPop: !engine.busy,
+            onPopInvokedWithResult: (didPop, result) {
+              if (!didPop) message('请先完成或取消当前传输');
+            },
+            child: Scaffold(
+              body: SafeArea(
+                child: Row(
+                  children: [
+                    if (wide) SizedBox(width: 216, child: _sidebar()),
+                    Expanded(
+                      child: Column(
+                        children: [
+                          _header(wide),
+                          if (engine.error != null)
+                            _notice(
+                              engine.error!,
+                              error: true,
+                              action: () => guard(engine.start),
+                            ),
+                          if (!engine.running && engine.error == null)
+                            _notice(
+                              '接收服务未启动',
+                              action: () => guard(engine.start),
+                            ),
+                          Expanded(
+                            child: SingleChildScrollView(
+                              padding: EdgeInsets.fromLTRB(
+                                wide ? 32 : 20,
+                                8,
+                                wide ? 32 : 20,
+                                28,
+                              ),
+                              child: Align(
+                                alignment: Alignment.topCenter,
+                                child: ConstrainedBox(
+                                  constraints: const BoxConstraints(
+                                    maxWidth: 1050,
+                                  ),
+                                  child: switch (page) {
+                                    0 => _nearby(wide),
+                                    1 => _history(),
+                                    _ => _settings(),
+                                  },
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              bottomNavigationBar: wide
+                  ? null
+                  : NavigationBar(
+                      selectedIndex: page,
+                      onDestinationSelected: (i) => setState(() => page = i),
+                      destinations: const [
+                        NavigationDestination(
+                          icon: Icon(Icons.devices_rounded),
+                          label: '附近设备',
+                        ),
+                        NavigationDestination(
+                          icon: Icon(Icons.history_rounded),
+                          label: '传输记录',
+                        ),
+                        NavigationDestination(
+                          icon: Icon(Icons.tune_rounded),
+                          label: '设置',
+                        ),
+                      ],
+                    ),
+            ),
+          );
+        },
+      );
+    },
+  );
+
+  Widget _sidebar() => ColoredBox(
+    color: Colors.white,
+    child: Padding(
+      padding: const EdgeInsets.fromLTRB(20, 28, 16, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: blue,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(
+                  Icons.swap_horiz_rounded,
+                  color: Colors.white,
+                  size: 27,
+                ),
+              ),
+              const SizedBox(width: 12),
+              const Text(
+                '邻传',
+                style: TextStyle(
+                  fontSize: 26,
+                  fontWeight: FontWeight.w800,
+                  color: navy,
+                ),
+              ),
+            ],
+          ),
+          const Padding(
+            padding: EdgeInsets.only(top: 10, bottom: 42),
+            child: Text(
+              '让文件，走近一点。',
+              style: TextStyle(color: muted, fontSize: 13),
+            ),
+          ),
+          for (var i = 0; i < 3; i++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Material(
+                color: page == i ? const Color(0xFFEAF1FF) : Colors.transparent,
+                borderRadius: BorderRadius.circular(12),
+                child: ListTile(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  leading: Icon(
+                    [
+                      Icons.devices_rounded,
+                      Icons.history_rounded,
+                      Icons.tune_rounded,
+                    ][i],
+                    color: page == i ? blue : muted,
+                  ),
+                  title: Text(
+                    ['附近设备', '传输记录', '设置'][i],
+                    style: TextStyle(
+                      fontWeight: page == i ? FontWeight.w700 : FontWeight.w400,
+                      color: page == i ? blue : navy,
+                    ),
+                  ),
+                  onTap: () => setState(() => page = i),
+                ),
+              ),
+            ),
+          const Spacer(),
+          const Divider(),
+          const SizedBox(height: 12),
+          const Row(
+            children: [
+              Icon(Icons.lan_outlined, size: 17, color: muted),
+              SizedBox(width: 8),
+              Text('文件留在局域网', style: TextStyle(color: muted, fontSize: 12)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            '邻传 1.0.0 · 实训版',
+            style: TextStyle(color: muted, fontSize: 12),
+          ),
+        ],
+      ),
+    ),
+  );
+
+  Widget _header(bool wide) => Padding(
+    padding: EdgeInsets.fromLTRB(wide ? 32 : 20, 22, wide ? 32 : 20, 20),
+    child: Row(
+      children: [
+        if (!wide) ...[
+          const Icon(Icons.swap_horiz_rounded, color: blue, size: 30),
+          const SizedBox(width: 10),
+        ],
+        Expanded(
+          child: Text(
+            wide ? ['附近设备', '传输记录', '设置'][page] : '邻传',
+            style: const TextStyle(fontSize: 23, fontWeight: FontWeight.w700),
+          ),
+        ),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            color: engine.running
+                ? const Color(0xFFE4F3ED)
+                : const Color(0xFFFBE8E6),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.circle,
+                size: 7,
+                color: engine.running ? const Color(0xFF238362) : Colors.red,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                engine.running ? '可接收' : '未启动',
+                style: TextStyle(
+                  fontSize: 12,
+                  color: engine.running ? const Color(0xFF238362) : Colors.red,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _surface(Widget child) => Material(
+    color: Colors.white,
+    borderRadius: BorderRadius.circular(18),
+    child: SizedBox(
+      width: double.infinity,
+      child: Padding(padding: const EdgeInsets.all(22), child: child),
+    ),
+  );
+  Widget _notice(String text, {bool error = false, VoidCallback? action}) =>
+      Padding(
+        padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+        child: Row(
+          children: [
+            Icon(
+              error ? Icons.error_outline : Icons.info_outline,
+              color: error ? Colors.red : blue,
+              size: 20,
+            ),
+            const SizedBox(width: 10),
+            Expanded(child: Text(text, style: const TextStyle(fontSize: 13))),
+            if (action != null)
+              TextButton(onPressed: action, child: const Text('重试')),
+          ],
+        ),
+      );
+
+  Widget _nearby(bool wide) {
+    final peers = engine.peers.values.toList()
+      ..sort((a, b) => a.name.compareTo(b.name));
+    final transfer = engine.active;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _surface(
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                '文件选好，发给身边的设备。',
+                style: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w700,
+                  height: 1.4,
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                '电脑与手机连接同一个 Wi-Fi，打开邻传即可互传。',
+                style: TextStyle(color: muted, height: 1.6),
+              ),
+              const SizedBox(height: 22),
+              Wrap(
+                spacing: 12,
+                runSpacing: 12,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: engine.busy || picking ? null : pickFiles,
+                    icon: const Icon(Icons.add_rounded),
+                    label: const Text('选择文件'),
+                  ),
+                  if (selected.isNotEmpty)
+                    TextButton(
+                      onPressed: engine.busy
+                          ? null
+                          : () => setState(() => selected = []),
+                      child: const Text('清空选择'),
+                    ),
+                  Text(
+                    selected.isEmpty
+                        ? '支持图片、文档、视频等文件'
+                        : '已选择 ${selected.length} 个文件',
+                    style: const TextStyle(color: muted, fontSize: 13),
+                  ),
+                ],
+              ),
+              if (selected.isNotEmpty) ...[
+                const SizedBox(height: 16),
+                const Divider(),
+                ...selected
+                    .take(5)
+                    .map(
+                      (f) => Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 6),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.insert_drive_file_outlined,
+                              color: blue,
+                              size: 19,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                p.basename(f.path),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                if (selected.length > 5)
+                  Text(
+                    '还有 ${selected.length - 5} 个文件',
+                    style: const TextStyle(color: muted),
+                  ),
+              ],
+            ],
+          ),
+        ),
+        if (engine.preparing)
+          const Padding(
+            padding: EdgeInsets.only(top: 18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                LinearProgressIndicator(),
+                SizedBox(height: 8),
+                Text('正在读取文件并计算校验值，请稍候…'),
+              ],
+            ),
+          ),
+        if (transfer != null) ...[
+          const SizedBox(height: 18),
+          _transfer(transfer),
+        ],
+        const SizedBox(height: 28),
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 16,
+          children: [
+            Text(
+              '可用设备  ${peers.length}',
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+            ),
+            Wrap(
+              spacing: 4,
+              children: [
+                TextButton.icon(
+                  onPressed: engine.running ? engine.refresh : null,
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                  label: const Text('刷新'),
+                ),
+                TextButton.icon(
+                  onPressed: engine.running ? manualConnect : null,
+                  icon: const Icon(Icons.add_link_rounded, size: 18),
+                  label: const Text('手动连接'),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (peers.isEmpty)
+          _surface(
+            Column(
+              children: [
+                const SizedBox(height: 12),
+                const Icon(
+                  Icons.wifi_find_rounded,
+                  size: 56,
+                  color: Color(0xFF9CB2CB),
+                ),
+                const SizedBox(height: 16),
+                const Text(
+                  '等待另一台设备加入',
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  '在电脑或安卓手机上打开邻传。\n没有找到？试试手动输入对方的 IP 地址。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: muted, height: 1.7),
+                ),
+                const SizedBox(height: 12),
+              ],
+            ),
+          )
+        else
+          LayoutBuilder(
+            builder: (context, box) {
+              final columns = box.maxWidth >= 700 ? 2 : 1;
+              return Wrap(
+                spacing: 14,
+                runSpacing: 14,
+                children: peers
+                    .map(
+                      (peer) => SizedBox(
+                        width: (box.maxWidth - (columns - 1) * 14) / columns,
+                        child: _peer(peer),
+                      ),
+                    )
+                    .toList(),
+              );
+            },
+          ),
+        if (engine.discoveryError != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child: Text(
+              engine.discoveryError!,
+              style: const TextStyle(color: muted, fontSize: 13),
+            ),
+          ),
+        const SizedBox(height: 22),
+        const Text(
+          '局域网 HTTP 传输 · 无需账号 · 手机传输时请保持应用在前台',
+          style: TextStyle(fontSize: 12, color: muted, height: 1.7),
+        ),
+      ],
+    );
+  }
+
+  Widget _peer(Peer peer) => _surface(
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFEDF3FD),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Icon(
+                peer.kind == 'mobile'
+                    ? Icons.smartphone_rounded
+                    : Icons.computer_rounded,
+                color: blue,
+                size: 30,
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    peer.name,
+                    style: const TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    '${peer.host}:${peer.port}',
+                    style: const TextStyle(color: muted, fontSize: 12),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: engine.busy || selected.isEmpty || !engine.running
+                ? null
+                : () => guard(() async {
+                    await engine.send(peer, List.of(selected));
+                  }),
+            icon: const Icon(Icons.north_east_rounded, size: 18),
+            label: const Text('发送到此设备'),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _transfer(Transfer transfer) => _surface(
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Icon(
+              transfer.incoming
+                  ? Icons.south_west_rounded
+                  : Icons.north_east_rounded,
+              color: blue,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                '${transfer.incoming ? '来自' : '发送给'} ${transfer.peerName}',
+                style: const TextStyle(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 17,
+                ),
+              ),
+            ),
+            Text(
+              transfer.status,
+              style: TextStyle(
+                color: transfer.status == '失败' ? Colors.red : blue,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Text(
+          '${transfer.files.length} 个文件 · ${formatBytes(transfer.total)}',
+          style: const TextStyle(color: muted),
+        ),
+        if (transfer.status == '等待确认' && transfer.incoming) ...[
+          const SizedBox(height: 12),
+          ...transfer.files
+              .take(5)
+              .map(
+                (f) =>
+                    Text(f.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+          if (transfer.files.length > 5)
+            Text('还有 ${transfer.files.length - 5} 个文件'),
+          const SizedBox(height: 18),
+          Wrap(
+            spacing: 10,
+            children: [
+              FilledButton(
+                onPressed: () => guard(engine.accept),
+                child: const Text('接受文件'),
+              ),
+              TextButton(onPressed: engine.reject, child: const Text('拒绝')),
+            ],
+          ),
+        ] else ...[
+          const SizedBox(height: 16),
+          LinearProgressIndicator(
+            value: transfer.status == '等待确认' ? null : transfer.progress,
+            minHeight: 7,
+            borderRadius: BorderRadius.circular(5),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            transfer.current.isEmpty
+                ? (transfer.status == '等待确认'
+                      ? '等待对方确认，60 秒后自动结束'
+                      : transfer.status)
+                : transfer.current,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          const SizedBox(height: 6),
+          Text(
+            '${transfer.completed}/${transfer.files.length} 个已校验 · ${formatBytes(transfer.bytes)} / ${formatBytes(transfer.total)}${transfer.status == '传输中' ? ' · ${formatBytes(transfer.speed)}/s' : ''}',
+            style: const TextStyle(color: muted, fontSize: 12),
+          ),
+          if (!transfer.terminal)
+            TextButton(onPressed: engine.cancel, child: const Text('取消传输')),
+        ],
+        if (transfer.error != null)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Text(
+              transfer.error!,
+              style: const TextStyle(color: Colors.red, fontSize: 13),
+            ),
+          ),
+        if (transfer.status == '已完成')
+          const Padding(
+            padding: EdgeInsets.only(top: 12),
+            child: Text(
+              '所有文件已通过 SHA-256 完整性校验',
+              style: TextStyle(color: Color(0xFF238362), fontSize: 13),
+            ),
+          ),
+        if (transfer.paths.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          ...transfer.paths.map(_fileActions),
+        ],
+      ],
+    ),
+  );
+
+  Widget _fileActions(String path) => Row(
+    children: [
+      Expanded(
+        child: Text(
+          p.basename(path),
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 13),
+        ),
+      ),
+      TextButton(
+        onPressed: () => guard(() async {
+          final result = await OpenFilex.open(path);
+          if (result.type != ResultType.done) message(result.message);
+        }),
+        child: const Text('打开'),
+      ),
+      if (Platform.isAndroid)
+        TextButton(
+          onPressed: () async {
+            picking = true;
+            await guard(() async {
+              final result = await const MethodChannel('neighbor_send/files')
+                  .invokeMethod<bool>('export', {
+                    'path': path,
+                    'name': p.basename(path),
+                  });
+              if (result == true) message('文件已导出');
+            });
+            picking = false;
+          },
+          child: const Text('导出'),
+        ),
+    ],
+  );
+
+  Widget _history() => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(
+        children: [
+          const Expanded(
+            child: Text(
+              '每一次传递，都有记录。',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+            ),
+          ),
+          IconButton(
+            tooltip: '清空记录',
+            onPressed: engine.store.history.isEmpty
+                ? null
+                : () async {
+                    final yes = await showDialog<bool>(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        title: const Text('清空传输记录？'),
+                        content: const Text('只清除记录，已接收的文件会保留。'),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context, false),
+                            child: const Text('取消'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(context, true),
+                            child: const Text('清空'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (yes == true) {
+                      engine.store.history.clear();
+                      await engine.store.save();
+                      engine.changed();
+                    }
+                  },
+            icon: const Icon(Icons.delete_outline_rounded),
+          ),
+        ],
+      ),
+      const SizedBox(height: 18),
+      if (engine.store.history.isEmpty)
+        _surface(
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 36),
+            child: Column(
+              children: [
+                Icon(Icons.history_rounded, size: 48, color: muted),
+                SizedBox(height: 16),
+                Text('还没有传输记录', style: TextStyle(fontSize: 17)),
+                SizedBox(height: 8),
+                Text('完成一次发送或接收后，就会显示在这里。', style: TextStyle(color: muted)),
+              ],
+            ),
+          ),
+        )
+      else
+        ...engine.store.history.map(
+          (item) => Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: _surface(
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
+                        item['incoming'] == true
+                            ? Icons.south_west_rounded
+                            : Icons.north_east_rounded,
+                        color: blue,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          '${item['incoming'] == true ? '来自' : '发送给'} ${item['peer']}',
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      Text(
+                        '${item['status']}',
+                        style: TextStyle(
+                          color: item['status'] == '失败' ? Colors.red : muted,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '${item['count']} 个文件 · ${formatBytes((item['bytes'] as num?) ?? 0)}',
+                    style: const TextStyle(color: muted),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    (item['time'] as String)
+                        .replaceFirst('T', ' ')
+                        .split('.')
+                        .first,
+                    style: const TextStyle(color: muted, fontSize: 12),
+                  ),
+                  if (item['error'] != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        '${item['error']}',
+                        style: const TextStyle(color: Colors.red, fontSize: 12),
+                      ),
+                    ),
+                  ...(item['paths'] as List? ?? []).whereType<String>().map(
+                    _fileActions,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+
+  Widget _settings() => _surface(
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          '本机设备',
+          style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 14),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('设备名称'),
+          subtitle: Text(engine.store.name),
+          trailing: const Icon(Icons.edit_outlined),
+          onTap: engine.busy ? null : _rename,
+        ),
+        const Divider(),
+        const SizedBox(height: 12),
+        const Text('连接地址', style: TextStyle(fontWeight: FontWeight.w600)),
+        const SizedBox(height: 10),
+        if (engine.addresses.isEmpty)
+          const Text(
+            '没有找到局域网 IPv4 地址，请连接 Wi-Fi 后重启软件。',
+            style: TextStyle(color: muted),
+          ),
+        ...engine.addresses.map(
+          (address) => Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: SelectableText('$address:${engine.actualPort}'),
+                ),
+                IconButton(
+                  tooltip: '复制地址',
+                  onPressed: () {
+                    Clipboard.setData(ClipboardData(text: address));
+                    message('IPv4 地址已复制');
+                  },
+                  icon: const Icon(Icons.copy_rounded, size: 18),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const Divider(),
+        ListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('接收位置'),
+          subtitle: SelectableText(engine.store.receivePath),
+          trailing: Platform.isAndroid
+              ? null
+              : const Icon(Icons.folder_open_outlined),
+          onTap: Platform.isAndroid || engine.busy
+              ? null
+              : () => guard(() async {
+                  final directory = await FilePicker.platform
+                      .getDirectoryPath();
+                  if (directory != null) {
+                    engine.store.settings['receivePath'] = directory;
+                    await engine.store.save();
+                    engine.changed();
+                  }
+                }),
+        ),
+        if (Platform.isAndroid)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 12),
+            child: Text(
+              '文件保存在应用目录，可在传输记录中打开或导出。卸载应用会删除应用目录中的文件。',
+              style: TextStyle(color: muted, fontSize: 12, height: 1.7),
+            ),
+          ),
+        const Divider(),
+        const SizedBox(height: 14),
+        const Text('连接遇到问题？', style: TextStyle(fontWeight: FontWeight.w700)),
+        const SizedBox(height: 10),
+        const Text(
+          '• 两台设备连接同一个允许互访的 Wi-Fi。\n• 在 Windows 防火墙中允许邻传访问专用网络。\n• Mac 请在系统设置中允许邻传访问本地网络。\n• 校园网或访客网络可能隔离设备，可换用路由器或热点。\n• 自动发现失败时，手动输入另一台设备的 IPv4 地址。\n• 手机传输时保持应用在前台，切到后台会取消当前传输。',
+          style: TextStyle(color: muted, height: 1.9),
+        ),
+        const SizedBox(height: 18),
+        const Text(
+          '邻传 1.0.0\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
+          style: TextStyle(color: muted, fontSize: 12, height: 1.8),
+        ),
+        TextButton(
+          onPressed: () => showLicensePage(
+            context: context,
+            applicationName: '邻传',
+            applicationVersion: '1.0.0',
+          ),
+          child: const Text('开源组件许可'),
+        ),
+        if (engine.store.lastError != null)
+          Text(
+            engine.store.lastError!,
+            style: const TextStyle(color: Colors.red),
+          ),
+      ],
+    ),
+  );
+
+  Future<void> _rename() async {
+    final controller = TextEditingController(text: engine.store.name);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('修改设备名称'),
+        content: TextField(
+          controller: controller,
+          maxLength: 40,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '设备名称'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final name = controller.text.trim();
+              if (name.isNotEmpty) Navigator.pop(context, name);
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (result != null) {
+      engine.store.settings['name'] = result;
+      await engine.store.save();
+      engine.refresh();
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 250));
+    controller.dispose();
+  }
+}
