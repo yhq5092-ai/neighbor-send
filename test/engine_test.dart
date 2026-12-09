@@ -463,6 +463,101 @@ void main() {
     },
   );
 
+  for (final mode in ['partial', 'corrupt', 'complete']) {
+    test(
+      'durable resume after real TCP interruption and both engine restarts: $mode',
+      () async {
+        final bytes = List<int>.generate(1024 * 1024, (i) => i % 239);
+        final source = await file('原图.bin', bytes);
+        // A failed production send persists the original batch identity and paths.
+        final unavailable = Peer(
+          id: b.store.id,
+          name: b.store.name,
+          host: '127.0.0.1',
+          port: 1,
+          kind: 'desktop',
+        );
+        await a.send(unavailable, [source]);
+        expect(a.pendingSend, isNotNull);
+        final batch = a.pendingSend!['batch'];
+        final offer = FileOffer(
+          id: newId(),
+          name: '原图.bin',
+          size: bytes.length,
+          hash: sha256.convert(bytes).toString(),
+        );
+        final client = HttpClient()..findProxy = (_) => 'DIRECT';
+        try {
+          final prepare = await client.postUrl(target.uri('prepare'));
+          prepare.headers.contentType = ContentType.json;
+          prepare.write(
+            jsonEncode({
+              'sender': a.info,
+              'resumeBatch': batch,
+              'files': [offer.toJson()],
+            }),
+          );
+          final response = await prepare.close();
+          final auth =
+              jsonDecode(await utf8.decoder.bind(response).join())
+                  as Map<String, dynamic>;
+          await b.accept();
+          final uri = target
+              .uri('upload')
+              .replace(
+                queryParameters: {
+                  'session': auth['session'],
+                  'token': auth['token'],
+                  'file': offer.id,
+                  'offset': '0',
+                },
+              );
+          final socket = await Socket.connect('127.0.0.1', b.actualPort);
+          socket.write(
+            'POST ${uri.path}?${uri.query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${bytes.length}\r\n\r\n',
+          );
+          final cutoff = mode == 'complete' ? bytes.length : 262144;
+          socket.add(bytes.sublist(0, cutoff));
+          await socket.flush();
+          await waitFor(() => b.active!.bytes >= cutoff);
+          socket.destroy();
+          await waitFor(() => b.active!.terminal && !b.active!.writing);
+          final key = b.resumeCache.key('${a.store.id}:$batch', 0);
+          if (mode == 'complete') {
+            expect(await b.resumeCache.receipt(key).exists(), isTrue);
+          } else {
+            expect(await b.resumeCache.part(key).length(), 262144);
+            if (mode == 'corrupt') {
+              await b.resumeCache
+                  .part(key)
+                  .writeAsBytes(List.filled(262144, 0));
+            }
+          }
+          await a.stop();
+          await b.stop();
+          a = NeighborEngine(a.store, port: 0, discoveryEnabled: false);
+          b = NeighborEngine(b.store, port: 0, discoveryEnabled: false);
+          await a.start();
+          await b.start();
+          expect(a.pendingSend!['batch'], batch);
+          target = await a.connect('127.0.0.1', port: b.actualPort);
+          final continuation = a.retryPending();
+          await waitFor(() => b.active?.status == '等待确认');
+          await b.accept();
+          await continuation;
+          expect(a.active!.status, '已完成');
+          expect(b.active!.status, '已完成');
+          expect(await File(b.active!.paths.single).readAsBytes(), bytes);
+          expect(a.pendingSend, isNull);
+          expect(await Directory(b.store.receivePath).list().length, 1);
+          expect(await b.resumeCache.part(key).exists(), isFalse);
+        } finally {
+          client.close(force: true);
+        }
+      },
+    );
+  }
+
   test('unsafe Windows names are normalized and invalid offers rejected', () {
     expect(safeName(r'..\..\CON.txt'), '_CON.txt');
     expect(safeName('hello?.txt '), 'hello_.txt');

@@ -100,6 +100,27 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   int page = 0;
   bool picking = false;
   bool backgroundPaused = false;
+  bool _backgroundActive = false;
+  Future<void> _backgroundUpdates = Future.value();
+  void syncBackgroundService() {
+    if (!Platform.isAndroid) return;
+    final active = engine.busy;
+    if (active == _backgroundActive) return;
+    _backgroundActive = active;
+    _backgroundUpdates = _backgroundUpdates.then((_) async {
+      try {
+        await const MethodChannel(
+          'neighbor_send/background',
+        ).invokeMethod('setActive', active);
+      } catch (e) {
+        if (active) {
+          _backgroundActive = false;
+          message('后台服务启动失败，请保持前台传输：$e');
+        }
+      }
+    });
+  }
+
   String? _offeredSession;
   StreamSubscription<void>? _incomingListener;
   List<File> selected = [];
@@ -108,6 +129,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _incomingListener = engine.events.stream.listen((_) {
+      syncBackgroundService();
       final transfer = engine.active;
       if (transfer != null &&
           transfer.incoming &&
@@ -129,11 +151,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (!Platform.isAndroid || picking) return;
-    // v1 is explicitly foreground-only: finish predictably instead of reporting
-    // success for a transfer the OS may suspend halfway through.
+    // The foreground service maintains an active user-started transfer.
     if (state == AppLifecycleState.paused) {
       backgroundPaused = true;
-      engine.cancel();
+      syncBackgroundService();
     } else if (state == AppLifecycleState.resumed && backgroundPaused) {
       backgroundPaused = false;
       engine.refresh();
@@ -159,23 +180,33 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   Future<void> pickFiles() async {
-    picking = true;
-    await guard(() async {
-      final result = await FilePicker.platform.pickFiles(allowMultiple: true);
-      if (!mounted || result == null) return;
-      final files = result.files
-          .where((f) => f.path != null)
-          .map((f) => File(f.path!))
-          .toList();
-      if (files.length > 200) {
-        message('每批最多发送 200 个文件');
-        return;
-      }
-      setState(() {
-        selected = files;
+    if (picking) return;
+    setState(() => picking = true);
+    try {
+      await guard(() async {
+        final result = await FilePicker.platform.pickFiles(
+          type: FileType.any,
+          allowMultiple: true,
+          compressionQuality: 0,
+        );
+        if (!mounted || result == null) return;
+        final files = result.files
+            .where((f) => f.path != null && f.path!.isNotEmpty)
+            .map((f) => File(f.path!))
+            .toList();
+        if (files.isEmpty) {
+          message('未取得可读取的文件路径，请重新选择本机文件');
+          return;
+        }
+        if (files.length > 200) {
+          message('每批最多发送 200 个文件');
+          return;
+        }
+        setState(() => selected = files);
       });
-    });
-    picking = false;
+    } finally {
+      if (mounted) setState(() => picking = false);
+    }
   }
 
   Future<void> manualConnect() async {
@@ -405,7 +436,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 8),
           const Text(
-            '邻传 1.0.1 · 实训版',
+            '邻传 1.1.0 · 实训版',
             style: TextStyle(color: muted, fontSize: 12),
           ),
         ],
@@ -519,6 +550,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     icon: const Icon(Icons.add_rounded),
                     label: const Text('选择文件'),
                   ),
+                  if (engine.pendingSend != null && !engine.busy)
+                    TextButton.icon(
+                      onPressed: () => guard(engine.retryPending),
+                      icon: const Icon(Icons.play_arrow),
+                      label: const Text('继续上次传输'),
+                    ),
                   if (selected.isNotEmpty)
                     TextButton(
                       onPressed: engine.busy
@@ -666,7 +703,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
         const SizedBox(height: 22),
         const Text(
-          '局域网 HTTP 传输 · 无需账号 · 手机传输时请保持应用在前台',
+          '局域网 HTTP 传输 · 无需账号 · 传输中可切换应用，断开后可继续上次传输',
           style: TextStyle(fontSize: 12, color: muted, height: 1.7),
         ),
       ],
@@ -1074,19 +1111,19 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         const Text('连接遇到问题？', style: TextStyle(fontWeight: FontWeight.w700)),
         const SizedBox(height: 10),
         const Text(
-          '• 两台设备连接同一个允许互访的 Wi-Fi。\n• 在 Windows 防火墙中允许邻传访问专用网络。\n• Mac 请在系统设置中允许邻传访问本地网络。\n• 校园网或访客网络可能隔离设备，可换用路由器或热点。\n• 自动发现失败时，手动输入另一台设备的 IPv4 地址。\n• 手机传输时保持应用在前台，切到后台会取消当前传输。',
+          '• 两台设备连接同一个允许互访的 Wi-Fi。\n• 在 Windows 防火墙中允许邻传访问专用网络。\n• Mac 请在系统设置中允许邻传访问本地网络。\n• 校园网或访客网络可能隔离设备，可换用路由器或热点。\n• 自动发现失败时，手动输入另一台设备的 IPv4 地址。\n• 传输时允许后台服务通知；断开后点击“继续上次传输”，对方确认后续传。',
           style: TextStyle(color: muted, height: 1.9),
         ),
         const SizedBox(height: 18),
         const Text(
-          '邻传 1.0.1\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
+          '邻传 1.1.0\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
           style: TextStyle(color: muted, fontSize: 12, height: 1.8),
         ),
         TextButton(
           onPressed: () => showLicensePage(
             context: context,
             applicationName: '邻传',
-            applicationVersion: '1.0.1',
+            applicationVersion: '1.1.0',
           ),
           child: const Text('开源组件许可'),
         ),

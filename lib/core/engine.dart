@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'discovery.dart';
+import 'resume.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'models.dart';
@@ -18,6 +19,39 @@ class NeighborEngine {
     this.idleTimeout = const Duration(seconds: 30),
   });
   final AppStore store;
+  late final ResumeCache resumeCache = ResumeCache(
+    Directory(p.join(store.root.path, 'resume')),
+  );
+  Map<String, dynamic>? pendingSend;
+  File get _pendingFile => File(p.join(store.root.path, 'pending-send.json'));
+  Future<void> retryPending() async {
+    final pending = pendingSend;
+    if (pending == null) return;
+    final peer =
+        peers[pending['peerId']] ??
+        await connect(pending['host'] as String, port: pending['port'] as int);
+    if (peer.id != pending['peerId']) {
+      throw const FormatException('目标设备身份改变，请重新选择设备');
+    }
+    await send(
+      peer,
+      (pending['paths'] as List).cast<String>().map(File.new).toList(),
+    );
+  }
+
+  Future<void> _savePending(Map<String, dynamic>? value) async {
+    pendingSend = value;
+    if (value == null) {
+      if (await _pendingFile.exists()) await _pendingFile.delete();
+    } else {
+      await store.root.create(recursive: true);
+      final temp = File('${_pendingFile.path}.tmp');
+      await temp.writeAsString(jsonEncode(value), flush: true);
+      await temp.rename(_pendingFile.path);
+    }
+    changed();
+  }
+
   final int port;
   final bool discoveryEnabled;
   final int discoveryPort;
@@ -62,6 +96,7 @@ class NeighborEngine {
   Map<String, dynamic> get info => {
     'app': 'neighbor-send',
     'version': 1,
+    'resumeVersion': 1,
     'id': store.id,
     'name': store.name,
     'kind': kind,
@@ -89,6 +124,14 @@ class NeighborEngine {
           .map((a) => a.address)
           .toList();
       running = true;
+      try {
+        pendingSend =
+            jsonDecode(await _pendingFile.readAsString())
+                as Map<String, dynamic>;
+      } catch (_) {
+        pendingSend = null;
+      }
+      await resumeCache.expire();
       error = null;
       if (discoveryEnabled) {
         await _startDiscovery(interfaces);
@@ -488,6 +531,10 @@ class NeighborEngine {
           files: files,
           remoteAddress: source.host,
         );
+        final batch = data['resumeBatch'];
+        if (batch is String && RegExp(r'^[a-f0-9]{48}$').hasMatch(batch)) {
+          transfer.resumeBatch = '${source.id}:$batch';
+        }
         active = transfer;
         if (_sessions.length >= 128) _sessions.remove(_sessions.keys.first);
         _sessions[transfer.id] = transfer;
@@ -495,6 +542,7 @@ class NeighborEngine {
         await _respond(request.response, 200, {
           'session': transfer.id,
           'token': transfer.token,
+          'resumeVersion': transfer.resumeBatch == null ? 0 : 1,
         });
         return;
       }
@@ -510,6 +558,35 @@ class NeighborEngine {
         final transfer = _authorized(request);
         if (!transfer.terminal) _finish(transfer, '已取消', '发送方取消了传输');
         await _respond(request.response, 200, {'ok': true});
+        return;
+      }
+      if ((route == '/neighbor/v1/offset' || route == '/neighbor/v1/reset') &&
+          request.method == 'POST') {
+        final transfer = _authorized(request);
+        if (transfer.resumeBatch == null ||
+            transfer.status != '传输中' ||
+            transfer.writing) {
+          throw const HttpException('当前不能查询或修改断点');
+        }
+        final index = transfer.files.indexWhere(
+          (f) => f.id == request.uri.queryParameters['file'],
+        );
+        if (index < 0) throw const FormatException('文件不在会话中');
+        final key = resumeCache.key(transfer.resumeBatch!, index);
+        transfer.writing = true;
+        transfer.status = '校验中';
+        changed();
+        try {
+          if (route.endsWith('/reset')) await resumeCache.reset(key);
+          final state = await resumeCache.state(key, transfer.files[index]);
+          if (transfer.terminal) throw const HttpException('会话已停止');
+          await _respond(request.response, 200, state);
+        } finally {
+          transfer.writing = false;
+          if (!transfer.terminal) transfer.status = '传输中';
+          transfer.activity = DateTime.now();
+          changed();
+        }
         return;
       }
       if (route == '/neighbor/v1/upload' && request.method == 'POST') {
@@ -558,6 +635,10 @@ class NeighborEngine {
   Future<void> _receive(HttpRequest request, Transfer transfer) async {
     if (transfer.status != '传输中' || transfer.writing) {
       await _respond(request.response, 409, {'error': '当前不能接收文件'});
+      return;
+    }
+    if (transfer.resumeBatch != null) {
+      await _receiveResumable(request, transfer);
       return;
     }
     final fileId = request.uri.queryParameters['file'];
@@ -616,6 +697,7 @@ class NeighborEngine {
       await temp.rename(destination);
       transfer.paths.add(destination);
       transfer.uploaded.add(offer.id);
+      transfer.status = '传输中';
       transfer.completed++;
       transfer.activity = DateTime.now();
       if (transfer.completed == transfer.files.length) _finish(transfer, '已完成');
@@ -645,6 +727,105 @@ class NeighborEngine {
     }
   }
 
+  Future<void> _receiveResumable(HttpRequest request, Transfer transfer) async {
+    final index = transfer.files.indexWhere(
+      (f) => f.id == request.uri.queryParameters['file'],
+    );
+    if (index < 0 || transfer.uploaded.contains(transfer.files[index].id)) {
+      throw const FormatException('文件不在待传列表中');
+    }
+    final offer = transfer.files[index];
+    final key = resumeCache.key(transfer.resumeBatch!, index);
+    final offset = int.tryParse(request.uri.queryParameters['offset'] ?? '0');
+    transfer.writing = true;
+    IOSink? sink;
+    var discard = false;
+    try {
+      final state = await resumeCache.state(key, offer);
+      if (offset != state['offset']) throw const FormatException('断点改变，请重试续传');
+      transfer.current = offer.name;
+      transfer.activity = DateTime.now();
+      var received = offset!;
+      if (state['done'] != true) {
+        final temp = resumeCache.part(key);
+        sink = temp.openWrite(mode: FileMode.append);
+        await for (final chunk in request.timeout(idleTimeout)) {
+          if (transfer.terminal) throw const HttpException('会话已停止');
+          received += chunk.length;
+          if (received > offer.size) {
+            discard = true;
+            throw const FormatException('文件大小超过声明值');
+          }
+          sink.add(chunk);
+          await sink.flush();
+          transfer.activity = DateTime.now();
+          transfer.bytes += chunk.length;
+          changed(progress: true);
+        }
+        await sink.close();
+        sink = null;
+        if (received != offer.size) throw const HttpException('连接中断，断点已保留');
+        transfer.status = '校验中';
+        final digest = await sha256
+            .bind(
+              temp.openRead().map((chunk) {
+                transfer.activity = DateTime.now();
+                return chunk;
+              }),
+            )
+            .first;
+        if (digest.toString() != offer.hash) {
+          discard = true;
+          throw const FormatException('SHA-256 校验不一致');
+        }
+        if (transfer.terminal) throw const HttpException('会话已停止');
+        final destination = uniquePath(transfer.directory!, offer.name);
+        // Copy into the destination filesystem before rename (cache may be on another disk).
+        final targetTemp = File(
+          p.join(
+            transfer.directory!.path,
+            '.neighbor-${transfer.id}-${offer.id}.part',
+          ),
+        );
+        try {
+          await temp.copy(targetTemp.path);
+          if (transfer.terminal) throw const HttpException('会话已停止');
+          await targetTemp.rename(destination);
+        } finally {
+          if (await targetTemp.exists()) await targetTemp.delete();
+        }
+        await resumeCache.completed(key, destination, offer.hash);
+        await temp.delete();
+        transfer.paths.add(destination);
+      } else {
+        transfer.paths.add(state['path'] as String);
+        await request.drain<void>();
+      }
+      transfer.bytes += offset;
+      transfer.status = '传输中';
+      transfer.uploaded.add(offer.id);
+      transfer.completed++;
+      if (transfer.completed == transfer.files.length) _finish(transfer, '已完成');
+      await _respond(request.response, 200, {'ok': true, 'sha256': offer.hash});
+    } catch (e) {
+      if (!transfer.terminal) _finish(transfer, '失败', '$e；已保留断点，可重新继续传输');
+      try {
+        await _respond(request.response, 422, {
+          'error': transfer.error ?? '传输停止',
+        });
+      } catch (_) {}
+    } finally {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      if (discard || transfer.status == '已取消' || transfer.status == '已拒绝') {
+        await resumeCache.reset(key);
+      }
+      transfer.writing = false;
+      changed();
+    }
+  }
+
   Future<Map<String, dynamic>> _json(
     Peer peer,
     String route, {
@@ -668,7 +849,9 @@ class NeighborEngine {
         request.write(jsonEncode(body));
       }
       final response = await request.close().timeout(
-        const Duration(seconds: 30),
+        route == 'offset' || route == 'reset'
+            ? const Duration(minutes: 10)
+            : const Duration(seconds: 30),
       );
       final bytes = <int>[];
       await for (final chunk in response.timeout(const Duration(seconds: 30))) {
@@ -711,12 +894,34 @@ class NeighborEngine {
           ),
         );
       }
+      final fingerprint = sha256
+          .convert(
+            utf8.encode(
+              jsonEncode({
+                'peer': peer.id,
+                'files': offers.map((f) => [f.name, f.size, f.hash]).toList(),
+              }),
+            ),
+          )
+          .toString();
+      final batch = pendingSend?['fingerprint'] == fingerprint
+          ? pendingSend!['batch'] as String
+          : newId();
+      await _savePending({
+        'fingerprint': fingerprint,
+        'batch': batch,
+        'peerId': peer.id,
+        'host': peer.host,
+        'port': peer.port,
+        'paths': files.map((f) => f.absolute.path).toList(),
+      });
       transfer = Transfer(
         id: newId(),
         peerName: peer.name,
         incoming: false,
         files: offers,
       );
+      transfer.resumeBatch = batch;
       active = transfer;
       preparing = false;
       changed();
@@ -727,7 +932,11 @@ class NeighborEngine {
       final prepared = await _json(
         peer,
         'prepare',
-        body: {'sender': info, 'files': offers.map((f) => f.toJson()).toList()},
+        body: {
+          'sender': info,
+          'files': offers.map((f) => f.toJson()).toList(),
+          'resumeBatch': batch,
+        },
         client: http,
       );
       _remoteSession = prepared['session'] as String;
@@ -774,17 +983,52 @@ class NeighborEngine {
         if (transfer.cancelled) return;
         transfer.current = offers[i].name;
         changed();
+        var offset = 0;
+        final fileQuery = {...query, 'file': offers[i].id};
+        if (prepared['resumeVersion'] == 1) {
+          transfer.status = '校验中';
+          changed();
+          var state = await _json(
+            peer,
+            'offset',
+            body: {},
+            query: fileQuery,
+            client: http,
+          );
+          offset = state['offset'] as int;
+          if (offset < 0 || offset > offers[i].size) {
+            throw const FormatException('远端断点无效');
+          }
+          final prefix = (await sha256.bind(files[i].openRead(0, offset)).first)
+              .toString();
+          if (prefix != state['prefix']) {
+            state = await _json(
+              peer,
+              'reset',
+              body: {},
+              query: fileQuery,
+              client: http,
+            );
+            offset = state['offset'] as int;
+            if (offset != 0) throw const FormatException('无法重置损坏的断点');
+          }
+          transfer.bytes += offset;
+          transfer.activity = DateTime.now();
+        }
+        transfer.status = '传输中';
         final request = await http
             .postUrl(
               peer
                   .uri('upload')
-                  .replace(queryParameters: {...query, 'file': offers[i].id}),
+                  .replace(
+                    queryParameters: {...fileQuery, 'offset': '$offset'},
+                  ),
             )
             .timeout(const Duration(seconds: 10));
-        request.contentLength = offers[i].size;
+        request.contentLength = offers[i].size - offset;
         request.headers.contentType = ContentType.binary;
         await request.addStream(
-          files[i].openRead().map((chunk) {
+          files[i].openRead(offset).map((chunk) {
             if (transfer!.cancelled) throw const HttpException('传输已取消');
             transfer.bytes += chunk.length;
             transfer.activity = DateTime.now();
@@ -792,8 +1036,10 @@ class NeighborEngine {
             return chunk;
           }),
         );
+        transfer.status = '校验中';
+        changed();
         final response = await request.close().timeout(
-          const Duration(seconds: 30),
+          const Duration(minutes: 10),
         );
         final result = await utf8.decoder
             .bind(response)
@@ -807,16 +1053,21 @@ class NeighborEngine {
         if (receipt['ok'] != true || receipt['sha256'] != offers[i].hash) {
           throw const FormatException('接收方返回的文件校验结果不一致');
         }
+        transfer.status = '传输中';
         transfer.completed++;
         changed();
       }
       _finish(transfer, '已完成');
+      await _savePending(null);
     } catch (e) {
       if (transfer == null) {
         rethrow;
       }
       if (!transfer.terminal) _finish(transfer, '失败', '发送失败：$e');
-      if (_remoteSession != null && _sendingToken != null) {
+      if (transfer.cancelled &&
+          transfer.status == '已取消' &&
+          _remoteSession != null &&
+          _sendingToken != null) {
         await _notifyCancel(peer, {
           'session': _remoteSession!,
           'token': _sendingToken!,
@@ -881,7 +1132,12 @@ class NeighborEngine {
   }
 
   Future<void> stop() async {
-    cancel();
+    if (active?.resumeBatch != null && !active!.terminal) {
+      _finish(active!, '失败', '服务已关闭，断点已保留');
+      _sendingClient?.close(force: true);
+    } else {
+      cancel();
+    }
     running = false;
     _generation++;
     for (final client in _discoveryClients.toList()) {

@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 root = Path(__file__).resolve().parents[1]
 for filename in ['DebugProfile.entitlements', 'Release.entitlements']:
     config = plistlib.loads((root/'macos/Runner'/filename).read_bytes())
+    assert config['com.apple.security.files.user-selected.read-write'] is True
     assert config['com.apple.security.network.server'] is True
     assert config['com.apple.security.network.client'] is True
     assert config['com.apple.security.app-sandbox'] is False

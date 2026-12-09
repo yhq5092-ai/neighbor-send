@@ -119,6 +119,7 @@ class Transfer {
   final String id, peerName, remoteAddress;
   final bool incoming;
   final List<FileOffer> files;
+  String? resumeBatch;
   String token = newId();
   String status = '等待确认';
   String current = '';

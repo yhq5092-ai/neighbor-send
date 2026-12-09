@@ -25,6 +25,22 @@ class MainActivity : FlutterActivity() {
                 acquire()
             }
         } catch (_: Exception) { /* Manual IP connection remains available. */ }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/background")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "setActive") { result.notImplemented() }
+                else {
+                    try {
+                        val service = Intent(this, TransferService::class.java)
+                        if (call.arguments == true) {
+                            if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 53319)
+                            }
+                            startForegroundService(service)
+                        } else { stopService(service) }
+                        result.success(null)
+                    } catch (e: Exception) { result.error("BACKGROUND", "无法启用后台传输：${e.message}", null) }
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/files")
             .setMethodCallHandler { call, result ->
                 if (call.method != "export") {
@@ -81,6 +97,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        stopService(Intent(this, TransferService::class.java))
         multicastLock?.let { if (it.isHeld) it.release() }
         exportResult?.error("CLOSED", "应用已关闭，请重新导出", null)
         exportResult = null
