@@ -11,6 +11,7 @@ import java.io.File
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
+    private var appSharing: InstalledAppSharing? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var exportResult: MethodChannel.Result? = null
     private var exportFile: File? = null
@@ -25,6 +26,9 @@ class MainActivity : FlutterActivity() {
                 acquire()
             }
         } catch (_: Exception) { /* Manual IP connection remains available. */ }
+        appSharing = InstalledAppSharing(this)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/apps")
+            .setMethodCallHandler { call, result -> appSharing!!.handle(call.method, call.arguments, result) }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/background")
             .setMethodCallHandler { call, result ->
                 if (call.method != "setActive") { result.notImplemented() }
@@ -102,6 +106,7 @@ class MainActivity : FlutterActivity() {
         exportResult?.error("CLOSED", "应用已关闭，请重新导出", null)
         exportResult = null
         exporter.shutdown()
+        appSharing?.close()
         super.onDestroy()
     }
 }

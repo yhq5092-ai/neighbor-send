@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import 'core/engine.dart';
 import 'core/models.dart';
 import 'core/store.dart';
+import 'platform/installed_apps.dart';
 
 const navy = Color(0xFF18364A);
 const blue = Color(0xFF176BE8);
@@ -203,6 +204,54 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           return;
         }
         setState(() => selected = files);
+      });
+    } finally {
+      if (mounted) setState(() => picking = false);
+    }
+  }
+
+  Future<void> pickApplications() async {
+    if (picking || engine.busy) return;
+    final limit = 200 - selected.length;
+    if (limit <= 0) {
+      message('本批已满 200 个文件，请清空或先发送');
+      return;
+    }
+    setState(() => picking = true);
+    try {
+      await guard(() async {
+        final apps = await showModalBottomSheet<List<InstalledApp>>(
+          context: context,
+          isScrollControlled: true,
+          builder: (_) => InstalledAppPicker(limit: limit),
+        );
+        if (!mounted || apps == null || apps.isEmpty) return;
+        if (engine.busy) {
+          message('请先完成当前传输，再添加应用');
+          return;
+        }
+        var added = 0;
+        var failures = 0;
+        for (final app in apps) {
+          message('正在准备 ${app.name} 安装包…');
+          try {
+            final path = await InstalledAppSharing.prepare(app);
+            if (!mounted) return;
+            final file = File(path);
+            if (!await file.exists()) throw const FormatException('安装包文件不存在');
+            if (!mounted) return;
+            setState(() => selected.add(file));
+            added++;
+          } catch (e) {
+            failures++;
+            message('${app.name} 准备失败：$e');
+          }
+        }
+        if (mounted) {
+          message(
+            '已添加 $added 个应用安装包${failures > 0 ? '，$failures 个失败' : ''}，请选择目标设备发送',
+          );
+        }
       });
     } finally {
       if (mounted) setState(() => picking = false);
@@ -436,7 +485,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 8),
           const Text(
-            '邻传 1.1.1 · 实训版',
+            '邻传 1.2.0 · 实训版',
             style: TextStyle(color: muted, fontSize: 12),
           ),
         ],
@@ -550,6 +599,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     icon: const Icon(Icons.add_rounded),
                     label: const Text('选择文件'),
                   ),
+                  if (Platform.isAndroid)
+                    OutlinedButton.icon(
+                      onPressed: engine.busy || picking
+                          ? null
+                          : pickApplications,
+                      icon: const Icon(Icons.apps_rounded),
+                      label: Text(picking ? '正在准备…' : '传应用'),
+                    ),
                   if (engine.pendingSend != null && !engine.busy)
                     TextButton.icon(
                       onPressed: () => guard(engine.retryPending),
@@ -1132,14 +1189,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 18),
         const Text(
-          '邻传 1.1.1\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
+          '邻传 1.2.0\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
           style: TextStyle(color: muted, fontSize: 12, height: 1.8),
         ),
         TextButton(
           onPressed: () => showLicensePage(
             context: context,
             applicationName: '邻传',
-            applicationVersion: '1.1.1',
+            applicationVersion: '1.2.0',
           ),
           child: const Text('开源组件许可'),
         ),
