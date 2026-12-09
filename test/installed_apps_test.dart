@@ -58,6 +58,18 @@ void main() {
       );
     },
   );
+  test(
+    'invalid native export response does not become a selected file',
+    () async {
+      final app = (await InstalledAppSharing.list()).first;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (_) async => {'path': ''});
+      await expectLater(
+        InstalledAppSharing.prepare(app),
+        throwsFormatException,
+      );
+    },
+  );
   for (final width in [320.0, 390.0]) {
     testWidgets('app picker filters apps and enforces capacity at $width', (
       tester,
@@ -67,7 +79,12 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       await tester.pumpWidget(
-        const MaterialApp(home: Scaffold(body: InstalledAppPicker(limit: 1))),
+        const MaterialApp(
+          home: Scaffold(
+            resizeToAvoidBottomInset: false,
+            body: InstalledAppPicker(limit: 1),
+          ),
+        ),
       );
       await tester.pumpAndSettle();
       expect(find.text('普通应用'), findsOneWidget);

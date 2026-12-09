@@ -232,8 +232,9 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         }
         var added = 0;
         var failures = 0;
+        String? firstFailure;
+        message('正在准备 ${apps.length} 个应用安装包…');
         for (final app in apps) {
-          message('正在准备 ${app.name} 安装包…');
           try {
             final path = await InstalledAppSharing.prepare(app);
             if (!mounted) return;
@@ -244,12 +245,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             added++;
           } catch (e) {
             failures++;
-            message('${app.name} 准备失败：$e');
+            firstFailure ??=
+                '${app.name}：${e is PlatformException ? e.message : e}';
           }
         }
         if (mounted) {
+          ScaffoldMessenger.of(context).hideCurrentSnackBar();
           message(
-            '已添加 $added 个应用安装包${failures > 0 ? '，$failures 个失败' : ''}，请选择目标设备发送',
+            '已添加 $added 个应用安装包${failures > 0 ? '，$failures 个失败：$firstFailure' : '，请选择目标设备发送'}',
           );
         }
       });
@@ -609,13 +612,15 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     ),
                   if (engine.pendingSend != null && !engine.busy)
                     TextButton.icon(
-                      onPressed: () => guard(engine.retryPending),
+                      onPressed: picking
+                          ? null
+                          : () => guard(engine.retryPending),
                       icon: const Icon(Icons.play_arrow),
                       label: const Text('继续上次传输'),
                     ),
                   if (selected.isNotEmpty)
                     TextButton(
-                      onPressed: engine.busy
+                      onPressed: engine.busy || picking
                           ? null
                           : () => setState(() => selected = []),
                       child: const Text('清空选择'),
@@ -814,7 +819,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         SizedBox(
           width: double.infinity,
           child: OutlinedButton.icon(
-            onPressed: engine.busy || selected.isEmpty || !engine.running
+            onPressed:
+                engine.busy || picking || selected.isEmpty || !engine.running
                 ? null
                 : () => guard(() async {
                     await engine.send(peer, List.of(selected));
