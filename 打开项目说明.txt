@@ -1,7 +1,7 @@
 邻传实训项目
 
 本目录是完整的 Flutter 软件工程，目标平台为 Windows、Mac 桌面和 Android。
-当前 1.1.1 安装文件在 dist：Windows ZIP、Android APK、Mac ZIP。
+当前 1.2.0 安装文件在 dist：Windows ZIP、Android APK、Mac ZIP。
 Windows 用户解压 ZIP 后运行 neighbor_send.exe，无需开发工具。
 先看 README.md 的“当前验证状态”和“本地运行”，不要把预览图片当作已安装的软件。
 
@@ -28,3 +28,5 @@ Android 构建：安装 Flutter 3.50.2、JDK 21、Android SDK。
 详细操作及限制见“后台与续传说明_1.1.0.txt”。
 
 1.1.1 增加整批剩余时间预估；每批最多200个文件，依次传输，不设固定GB上限。
+
+1.2.0 安卓新增“传应用”：普通应用发送原始APK，分包应用发送完整ZIP。桌面端可保存安卓安装包，不能作为本机应用直接运行。
