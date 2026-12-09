@@ -1,0 +1,11 @@
+2026-12-09 Mac 文件选择修复
+
+反馈：Windows 与手机、Mac 可互传，Mac 选择文件无反应或结果为空。
+证据：file_picker 10.3.10 的 checkEntitlement 无论 app-sandbox 是否关闭，均要求 user-selected.read-only 或 read-write 声明；现有构建两者都未声明。
+修复：Debug/Release 添加 com.apple.security.files.user-selected.read-write，保留非沙盒发行方式；选择中状态通过 finally 恢复，空路径给出提示。明确 compressionQuality=0，不重编码图片。
+验证：静态分析与22项现有测试通过，原生平台配置检查增加必需权限断言；Mac包重新签名、构建并安装。仍需用户实际选择文件并发送到手机复测。
+
+另两项需求的当前状态：
+Android切后台主动取消仍属于现有版本行为，尚未新增前台传输服务。
+当前不支持断点续传；失败/取消会删除当前临时文件，旧版本中途取消的文件需重新发送。
+后台服务和持久化断点协议需要独立实现与真机测试，不能只删除生命周期中的取消调用。
