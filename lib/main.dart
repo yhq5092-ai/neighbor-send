@@ -852,6 +852,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           if (!transfer.terminal)
             TextButton(onPressed: engine.cancel, child: const Text('取消传输')),
         ],
+        if (transfer.resumedBytes > 0)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              '已从断点恢复 ${formatBytes(transfer.resumedBytes)}，速度仅统计本次传输',
+              style: const TextStyle(color: blue, fontSize: 12),
+            ),
+          ),
         if (transfer.error != null)
           Padding(
             padding: const EdgeInsets.only(top: 10),

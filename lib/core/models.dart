@@ -125,6 +125,7 @@ class Transfer {
   String current = '';
   String? error;
   int bytes = 0;
+  int resumedBytes = 0;
   int completed = 0;
   bool cancelled = false;
   bool writing = false;
@@ -140,7 +141,7 @@ class Transfer {
       total == 0 ? (status == '已完成' ? 1 : 0) : (bytes / total).clamp(0, 1);
   double get speed => started == null
       ? 0
-      : bytes /
+      : (bytes - resumedBytes).clamp(0, total) /
             max(1, DateTime.now().difference(started!).inMilliseconds / 1000);
   Map<String, dynamic> record() => {
     'id': id,

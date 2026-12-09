@@ -746,6 +746,8 @@ class NeighborEngine {
       transfer.current = offer.name;
       transfer.activity = DateTime.now();
       var received = offset!;
+      transfer.bytes += offset;
+      transfer.resumedBytes += offset;
       if (state['done'] != true) {
         final temp = resumeCache.part(key);
         sink = temp.openWrite(mode: FileMode.append);
@@ -801,7 +803,6 @@ class NeighborEngine {
         transfer.paths.add(state['path'] as String);
         await request.drain<void>();
       }
-      transfer.bytes += offset;
       transfer.status = '传输中';
       transfer.uploaded.add(offer.id);
       transfer.completed++;
@@ -1013,6 +1014,7 @@ class NeighborEngine {
             if (offset != 0) throw const FormatException('无法重置损坏的断点');
           }
           transfer.bytes += offset;
+          transfer.resumedBytes += offset;
           transfer.activity = DateTime.now();
         }
         transfer.status = '传输中';
