@@ -436,7 +436,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 8),
           const Text(
-            '邻传 1.1.0 · 实训版',
+            '邻传 1.1.1 · 实训版',
             style: TextStyle(color: muted, fontSize: 12),
           ),
         ],
@@ -565,7 +565,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     ),
                   Text(
                     selected.isEmpty
-                        ? '支持图片、文档、视频等文件'
+                        ? '每批最多 200 个文件，依次传输，保留原文件'
                         : '已选择 ${selected.length} 个文件',
                     style: const TextStyle(color: muted, fontSize: 13),
                   ),
@@ -849,6 +849,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             '${transfer.completed}/${transfer.files.length} 个已校验 · ${formatBytes(transfer.bytes)} / ${formatBytes(transfer.total)}${transfer.status == '传输中' ? ' · ${formatBytes(transfer.speed)}/s' : ''}',
             style: const TextStyle(color: muted, fontSize: 12),
           ),
+          if (transfer.timeEstimateLabel().isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                transfer.timeEstimateLabel(),
+                style: const TextStyle(color: muted, fontSize: 12),
+              ),
+            ),
           if (!transfer.terminal)
             TextButton(onPressed: engine.cancel, child: const Text('取消传输')),
         ],
@@ -1124,14 +1132,14 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 18),
         const Text(
-          '邻传 1.1.0\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
+          '邻传 1.1.1\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
           style: TextStyle(color: muted, fontSize: 12, height: 1.8),
         ),
         TextButton(
           onPressed: () => showLicensePage(
             context: context,
             applicationName: '邻传',
-            applicationVersion: '1.1.0',
+            applicationVersion: '1.1.1',
           ),
           child: const Text('开源组件许可'),
         ),

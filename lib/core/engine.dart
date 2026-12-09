@@ -671,7 +671,7 @@ class NeighborEngine {
         sink.add(chunk);
         // Bound queued disk writes and surface disk-full errors promptly.
         await sink.flush();
-        transfer.bytes += chunk.length;
+        transfer.recordBytes(chunk.length);
         transfer.activity = DateTime.now();
         changed(progress: true);
       }
@@ -761,7 +761,7 @@ class NeighborEngine {
           sink.add(chunk);
           await sink.flush();
           transfer.activity = DateTime.now();
-          transfer.bytes += chunk.length;
+          transfer.recordBytes(chunk.length);
           changed(progress: true);
         }
         await sink.close();
@@ -1032,7 +1032,7 @@ class NeighborEngine {
         await request.addStream(
           files[i].openRead(offset).map((chunk) {
             if (transfer!.cancelled) throw const HttpException('传输已取消');
-            transfer.bytes += chunk.length;
+            transfer.recordBytes(chunk.length);
             transfer.activity = DateTime.now();
             changed(progress: true);
             return chunk;

@@ -139,10 +139,86 @@ class Transfer {
   bool get terminal => ['已完成', '已拒绝', '已取消', '失败'].contains(status);
   double get progress =>
       total == 0 ? (status == '已完成' ? 1 : 0) : (bytes / total).clamp(0, 1);
-  double get speed => started == null
-      ? 0
-      : (bytes - resumedBytes).clamp(0, total) /
-            max(1, DateTime.now().difference(started!).inMilliseconds / 1000);
+  final List<(DateTime, int)> _samples = [];
+  DateTime? _lastData, _trafficStarted;
+
+  void recordBytes(int count, {DateTime? at}) {
+    final now = at ?? DateTime.now();
+    if (_lastData == null || now.difference(_lastData!).inSeconds >= 5) {
+      _samples.clear();
+      _trafficStarted = now;
+      _samples.add((now, bytes - resumedBytes));
+    }
+    bytes += count;
+    _lastData = now;
+    if (now.difference(_samples.last.$1).inMilliseconds >= 200) {
+      _samples.add((now, bytes - resumedBytes));
+    }
+    _prune(now);
+  }
+
+  void _prune(DateTime now) {
+    final cutoff = now.subtract(const Duration(seconds: 8));
+    while (_samples.length > 1 && _samples[1].$1.isBefore(cutoff)) {
+      _samples.removeAt(0);
+    }
+  }
+
+  double recentSpeed({DateTime? at}) {
+    final now = at ?? DateTime.now();
+    if (_lastData == null ||
+        _samples.isEmpty ||
+        now.difference(_lastData!).inSeconds >= 5) {
+      return 0;
+    }
+    _prune(now);
+    return max(0, bytes - resumedBytes - _samples.first.$2) /
+        max(0.25, now.difference(_samples.first.$1).inMilliseconds / 1000);
+  }
+
+  double get speed => recentSpeed();
+
+  Duration? remainingTime({DateTime? at}) {
+    final now = at ?? DateTime.now();
+    if (status != '传输中' ||
+        bytes >= total ||
+        _trafficStarted == null ||
+        now.difference(_trafficStarted!).inSeconds < 2) {
+      return null;
+    }
+    final rate = recentSpeed(at: now);
+    if (rate <= 0) return null;
+    return Duration(
+      seconds: ((total - bytes) / rate).ceil().clamp(1, 315360000),
+    );
+  }
+
+  String timeEstimateLabel({DateTime? at}) {
+    final now = at ?? DateTime.now();
+    if (terminal) return '';
+    if (status == '校验中' || (status == '传输中' && bytes >= total)) {
+      return '正在校验或等待接收回执，暂不预估时间';
+    }
+    if (status != '传输中') return '';
+    if (_lastData != null && now.difference(_lastData!).inSeconds >= 5) {
+      return '等待数据，网络恢复后更新剩余时间';
+    }
+    final remaining = remainingTime(at: now);
+    if (remaining == null) return '正在估算整批剩余时间…';
+    final seconds = remaining.inSeconds;
+    final String text;
+    if (seconds >= 86400) {
+      text = '超过 24 小时';
+    } else if (seconds >= 3600) {
+      text = '${seconds ~/ 3600} 小时 ${seconds % 3600 ~/ 60} 分';
+    } else if (seconds >= 60) {
+      text = '${seconds ~/ 60} 分 ${seconds % 60} 秒';
+    } else {
+      text = '$seconds 秒';
+    }
+    return '整批预计剩余 $text（不含最终校验）';
+  }
+
   Map<String, dynamic> record() => {
     'id': id,
     'peer': peerName,
