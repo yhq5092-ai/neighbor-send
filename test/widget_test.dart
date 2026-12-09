@@ -61,6 +61,16 @@ void main() {
       expect(find.text('接受文件'), findsOneWidget);
       expect(find.text('实训报告.pdf'), findsOneWidget);
       expect(tester.takeException(), isNull);
+      engine.active!.status = '传输中';
+      engine.active!.recordBytes(
+        256,
+        at: DateTime.now().subtract(const Duration(seconds: 3)),
+      );
+      engine.active!.recordBytes(256);
+      engine.changed();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('整批预计剩余'), findsOneWidget);
+      expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());
       await engine.events.close();
     });
