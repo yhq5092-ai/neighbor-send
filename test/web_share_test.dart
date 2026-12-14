@@ -171,17 +171,24 @@ void main() {
         ),
       );
       await engine.accept();
-      expect(
-        (await call(
-          '/upload${query(prepared)}&file=${prepared['files'][0]}',
-          method: 'POST',
-          body: [1, 2],
-        )).$1,
-        422,
-      );
+      try {
+        expect(
+          (await call(
+            '/upload${query(prepared)}&file=${prepared['files'][0]}',
+            method: 'POST',
+            body: [1, 2],
+          )).$1,
+          422,
+        );
+      } on HttpException {
+        // Windows can reset an oversized request before delivering the error
+        // header. The required outcome remains rejection and no saved file.
+      }
       while (engine.active!.writing) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
+      expect(engine.active!.status, '失败');
+      expect(engine.active!.error, '文件大小超过声明值');
       expect(await Directory('${root.path}/receive').list().length, 0);
       engine.stopWebShare();
       expect(
