@@ -25,10 +25,13 @@ class AppStore {
       /* First launch or corrupt settings: use defaults. */
     }
     if (settings['id'] is! String) settings['id'] = newId();
-    if (settings['name'] is! String) {
-      settings['name'] = Platform.isAndroid
-          ? '我的安卓手机'
-          : (Platform.isMacOS ? '我的 Mac' : '我的电脑');
+    final generic = ['我的安卓手机', '我的 Mac', '我的电脑'];
+    settings['autoName'] ??=
+        settings['name'] is! String || generic.contains(settings['name']);
+    if (settings['autoName'] == true) {
+      final label = Platform.isAndroid ? '安卓手机' : Platform.localHostname;
+      settings['name'] =
+          '$label · ${id.substring(id.length - 6).toUpperCase()}';
     }
     if (settings['receivePath'] is! String) {
       settings['receivePath'] = defaultReceivePath;

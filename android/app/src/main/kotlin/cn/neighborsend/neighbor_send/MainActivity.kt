@@ -26,6 +26,11 @@ class MainActivity : FlutterActivity() {
                 acquire()
             }
         } catch (_: Exception) { /* Manual IP connection remains available. */ }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/device")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "name") result.success("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+                else result.notImplemented()
+            }
         appSharing = InstalledAppSharing(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/apps")
             .setMethodCallHandler { call, result -> appSharing!!.handle(call.method, call.arguments, result) }

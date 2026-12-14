@@ -4,6 +4,7 @@ import 'dart:io';
 import 'discovery.dart';
 import 'resume.dart';
 import 'web_share.dart';
+import 'security.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'models.dart';
@@ -20,6 +21,20 @@ class NeighborEngine {
     this.idleTimeout = const Duration(seconds: 30),
   });
   final AppStore store;
+  late final security = SecurityIdentity(
+    Directory(p.join(store.root.path, 'security')),
+  );
+  Pairing? pairing;
+  bool _pairingBusy = false;
+  final Map<String, Pairing> _pairRequests = {};
+  final Map<String, DateTime> _pairAttempts = {};
+  bool isPaired(Peer peer) => security.matches(peer);
+  bool identityChanged(Peer peer) =>
+      security.trusted.containsKey(peer.id) && !isPaired(peer);
+  HttpClient secureClient(Peer peer) => security.client(peer);
+  void authorizeRequest(HttpClientRequest request, Peer peer) =>
+      security.attach(request, peer, store.id);
+
   late final ResumeCache resumeCache = ResumeCache(
     Directory(p.join(store.root.path, 'resume')),
   );
@@ -83,6 +98,8 @@ class NeighborEngine {
   final Map<String, Transfer> _sessions = {};
   final events = StreamController<void>.broadcast();
   HttpServer? _server;
+  HttpServer? _secureServer;
+  int get securePort => _secureServer!.port;
   RawDatagramSocket? _udp;
   Timer? _timer;
   final List<InternetAddress> _discoveryAddresses = [];
@@ -116,6 +133,9 @@ class NeighborEngine {
     'app': 'neighbor-send',
     'version': 1,
     'resumeVersion': 1,
+    'securePort': _secureServer?.port,
+    'fingerprint': _secureServer == null ? null : security.fingerprint,
+    'securityVersion': 1,
     'id': store.id,
     'name': store.name,
     'kind': kind,
@@ -131,6 +151,16 @@ class NeighborEngine {
     if (running) return;
     _generation++;
     try {
+      await security.load();
+      _secureServer = await HttpServer.bindSecure(
+        InternetAddress.anyIPv4,
+        port == 0 ? 0 : port + 1,
+        security.context,
+      );
+      _secureServer!.idleTimeout = const Duration(seconds: 35);
+      _secureServer!.listen(
+        (request) => unawaited(_handle(request, secure: true)),
+      );
       _server = await HttpServer.bind(InternetAddress.anyIPv4, port);
       _server!.idleTimeout = const Duration(seconds: 35);
       _server!.listen((request) {
@@ -163,6 +193,8 @@ class NeighborEngine {
       });
     } catch (e) {
       await _server?.close(force: true);
+      await _secureServer?.close(force: true);
+      _secureServer = null;
       _server = null;
       running = false;
       error = '无法启动接收服务（端口 $port）：$e';
@@ -389,6 +421,7 @@ class NeighborEngine {
     if (data['app'] != 'neighbor-send' ||
         data['version'] != 1 ||
         data['id'] is! String ||
+        !RegExp(r'^[a-f0-9]{48}$').hasMatch(data['id']) ||
         data['name'] is! String ||
         data['port'] is! int ||
         data['port'] < 1 ||
@@ -403,6 +436,17 @@ class NeighborEngine {
       ),
       host: host,
       port: data['port'],
+      securePort:
+          data['securePort'] is int &&
+              data['securePort'] > 0 &&
+              data['securePort'] <= 65535
+          ? data['securePort']
+          : null,
+      fingerprint:
+          data['fingerprint'] is String &&
+              RegExp(r'^[a-f0-9]{64}$').hasMatch(data['fingerprint'])
+          ? data['fingerprint']
+          : null,
       kind: data['kind'] == 'mobile' ? 'mobile' : 'desktop',
     );
   }
@@ -479,6 +523,7 @@ class NeighborEngine {
     Map<String, dynamic> data,
   ) async {
     response.statusCode = status;
+    response.headers.set('Cache-Control', 'no-store');
     response.headers.contentType = ContentType.json;
     response.write(jsonEncode(data));
     await response.close();
@@ -488,6 +533,8 @@ class NeighborEngine {
     final transfer = _sessions[request.uri.queryParameters['session']];
     if (transfer == null ||
         !transfer.incoming ||
+        (transfer.sourceHashVerified &&
+            transfer.peerId != request.headers.value('X-Neighbor-Id')) ||
         request.uri.queryParameters['session'] != transfer.id ||
         request.uri.queryParameters['token'] != transfer.token ||
         request.connectionInfo?.remoteAddress.address !=
@@ -497,7 +544,7 @@ class NeighborEngine {
     return transfer;
   }
 
-  Future<void> _handle(HttpRequest request) async {
+  Future<void> _handle(HttpRequest request, {bool secure = false}) async {
     try {
       final route = request.uri.path;
       if (route == '/web' || route.startsWith('/web/')) {
@@ -527,6 +574,26 @@ class NeighborEngine {
         await _respond(request.response, 200, info);
         return;
       }
+      if (!secure) {
+        await _respond(request.response, 426, {
+          'error': '请更新双方邻传并配对，原生传输仅使用加密连接',
+        });
+        return;
+      }
+      if (route.startsWith('/neighbor/v1/pair/')) {
+        await _handlePair(request);
+        return;
+      }
+      security.authorize(request);
+      if (route == '/neighbor/v1/unpair' && request.method == 'POST') {
+        final senderId = request.headers.value('X-Neighbor-Id');
+        security.trusted.remove(senderId);
+        if (pairing?.peer.id == senderId) pairing!.status = '已取消配对';
+        await security.save();
+        changed();
+        await _respond(request.response, 200, {'ok': true});
+        return;
+      }
       if (route == '/neighbor/v1/prepare' && request.method == 'POST') {
         if (busy) {
           await _respond(request.response, 409, {'error': '对方正在处理另一批文件'});
@@ -542,6 +609,10 @@ class NeighborEngine {
           data['sender'] as Map<String, dynamic>,
           request.connectionInfo!.remoteAddress.address,
         );
+        if (source.id != request.headers.value('X-Neighbor-Id') ||
+            !isPaired(source)) {
+          throw const HttpException('发送方身份不一致');
+        }
         peers[source.id] = source;
         _manualPeers.add(source.id);
         final rawFiles = data['files'] as List;
@@ -557,6 +628,7 @@ class NeighborEngine {
         final transfer = Transfer(
           id: newId(),
           peerName: source.name,
+          peerId: source.id,
           incoming: true,
           files: files,
           remoteAddress: source.host,
@@ -627,12 +699,316 @@ class NeighborEngine {
     } catch (e) {
       try {
         await _respond(request.response, e is HttpException ? 403 : 400, {
-          'error': e is FormatException ? e.message : '请求无效或连接中断',
+          'error': e is FormatException
+              ? e.message
+              : (e is HttpException ? e.message : '请求无效或连接中断'),
         });
       } catch (_) {
         /* Connection already closed. */
       }
     }
+  }
+
+  Future<Map<String, dynamic>> _pairJson(
+    Peer peer,
+    String route,
+    Map<String, dynamic> body,
+  ) async {
+    final client = security.client(peer, pairing: true);
+    try {
+      final request = await client
+          .postUrl(peer.uri('pair/$route'))
+          .timeout(const Duration(seconds: 10));
+      request.followRedirects = false;
+      request.headers.contentType = ContentType.json;
+      request.write(jsonEncode(body));
+      final response = await request.close().timeout(
+        const Duration(seconds: 10),
+      );
+      final bytes = <int>[];
+      await for (final chunk in response.timeout(const Duration(seconds: 10))) {
+        if (bytes.length + chunk.length > 65536) {
+          throw const FormatException('配对响应过大');
+        }
+        bytes.addAll(chunk);
+      }
+      final data = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+      if (response.statusCode != 200) {
+        throw HttpException(data['error']?.toString() ?? '配对失败');
+      }
+      return data;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<Pairing> requestPair(Peer peer) async {
+    if (_pairingBusy || (pairing?.active ?? false)) {
+      throw const HttpException('请先结束当前配对');
+    }
+    if (peer.securePort == null || peer.fingerprint == null) {
+      throw const HttpException('对方需要升级后才能加密配对');
+    }
+    _pairingBusy = true;
+    final nonce = newId(), secret = newId();
+    try {
+      final data = await _pairJson(peer, 'request', {
+        'sender': info,
+        'commitment': sha256.convert(utf8.encode(nonce)).toString(),
+        'secret': secret,
+      });
+      if (!running) throw const HttpException('服务已停止');
+      await _pairJson(peer, 'reveal', {
+        'id': data['id'],
+        'capability': data['capability'],
+        'nonce': nonce,
+      });
+      final result = Pairing(
+        id: data['id'],
+        capability: data['capability'],
+        peer: peer,
+        incoming: false,
+        nonceA: nonce,
+        nonceB: data['nonce'],
+        secret: secret,
+        code: pairingCode(
+          info,
+          {'id': peer.id, 'fingerprint': peer.fingerprint},
+          nonce,
+          data['nonce'],
+        ),
+      );
+      pairing = result;
+      changed();
+      return result;
+    } finally {
+      _pairingBusy = false;
+    }
+  }
+
+  Future<void> confirmPairing() async {
+    final current = pairing;
+    if (current == null || !current.pending) {
+      throw const HttpException('配对已结束或过期');
+    }
+    if (current.incoming) {
+      current.localConfirmed = true;
+      await _completePair(current);
+    } else {
+      final data = await _pairJson(current.peer, 'confirm', {
+        'id': current.id,
+        'capability': current.capability,
+      });
+      current.localConfirmed = true;
+      await _applyPairResult(current, data);
+    }
+    changed();
+  }
+
+  Future<void> pollPairing() async {
+    final current = pairing;
+    if (current == null || current.incoming || !current.pending) return;
+    final data = await _pairJson(current.peer, 'status', {
+      'id': current.id,
+      'capability': current.capability,
+    });
+    if (pairing != current || !current.pending) return;
+    await _applyPairResult(current, data);
+    changed();
+  }
+
+  Future<void> _applyPairResult(
+    Pairing current,
+    Map<String, dynamic> data,
+  ) async {
+    if (data['status'] == '已配对') {
+      if (!current.localConfirmed ||
+          !current.pending ||
+          data['secret'] is! String ||
+          !RegExp(r'^[a-f0-9]{48}$').hasMatch(data['secret'])) {
+        throw const HttpException('配对状态无效');
+      }
+      await _persistTrust(current, {
+        'name': current.peer.name,
+        'fingerprint': current.peer.fingerprint,
+        'incoming': current.secret,
+        'outgoing': data['secret'],
+      });
+    } else if (!['等待核对', '正在保存'].contains(data['status'])) {
+      current.status = data['status']?.toString() ?? '已拒绝';
+    }
+  }
+
+  Future<void> _completePair(Pairing current) async {
+    if (current.pending && current.localConfirmed && current.remoteConfirmed) {
+      await _persistTrust(current, {
+        'name': current.peer.name,
+        'fingerprint': current.peer.fingerprint,
+        'incoming': current.secret,
+        'outgoing': current.remoteSecret,
+      });
+    }
+  }
+
+  Future<void> _persistTrust(
+    Pairing current,
+    Map<String, dynamic> record,
+  ) async {
+    final previous = security.trusted[current.peer.id];
+    current.status = '正在保存';
+    security.trusted[current.peer.id] = record;
+    try {
+      await security.save();
+      if (current.status == '正在保存') {
+        current.status = '已配对';
+      } else {
+        if (previous == null) {
+          security.trusted.remove(current.peer.id);
+        } else {
+          security.trusted[current.peer.id] = previous;
+        }
+        await security.save();
+      }
+    } catch (_) {
+      if (previous == null) {
+        security.trusted.remove(current.peer.id);
+      } else {
+        security.trusted[current.peer.id] = previous;
+      }
+      current.status = '保存失败';
+      rethrow;
+    }
+  }
+
+  void cancelPairing() {
+    final current = pairing;
+    if (current != null && current.active) {
+      current.status = '已拒绝';
+      if (!current.incoming) {
+        unawaited(
+          _pairJson(current.peer, 'cancel', {
+            'id': current.id,
+            'capability': current.capability,
+          }).catchError((_) => <String, dynamic>{}),
+        );
+      }
+      changed();
+    }
+  }
+
+  Future<void> unpair(String id) async {
+    if (busy || pairing?.status == '正在保存') {
+      throw const HttpException('请先结束当前传输或配对');
+    }
+    final peer = peers[id];
+    if (peer != null && isPaired(peer)) {
+      try {
+        await _json(peer, 'unpair', body: {});
+      } catch (_) {
+        /* Local revocation always applies. */
+      }
+    }
+    security.trusted.remove(id);
+    if (pairing?.peer.id == id) pairing!.status = '已取消配对';
+    await security.save();
+    changed();
+  }
+
+  Future<void> _handlePair(HttpRequest request) async {
+    if (request.method != 'POST') throw const HttpException('配对仅支持 POST');
+    final data = await _readJson(request);
+    final route = request.uri.path.split('/').last;
+    if (route == 'request') {
+      final source = _parsePeer(
+        data['sender'] as Map<String, dynamic>,
+        request.connectionInfo!.remoteAddress.address,
+      );
+      if (source.id == store.id ||
+          source.fingerprint == null ||
+          source.securePort == null ||
+          data['commitment'] is! String ||
+          !RegExp(r'^[a-f0-9]{64}$').hasMatch(data['commitment']) ||
+          data['secret'] is! String ||
+          !RegExp(r'^[a-f0-9]{48}$').hasMatch(data['secret'])) {
+        throw const FormatException('无效配对请求');
+      }
+      if (_pairingBusy || (pairing?.active ?? false)) {
+        throw const HttpException('对方正在核对其他设备');
+      }
+      final address = request.connectionInfo!.remoteAddress.address;
+      final last = _pairAttempts[address];
+      if (last != null && DateTime.now().difference(last).inSeconds < 5) {
+        throw const HttpException('配对请求过于频繁');
+      }
+      if (_pairAttempts.length > 128) _pairAttempts.clear();
+      _pairAttempts[address] = DateTime.now();
+      final nonce = newId();
+      final current = Pairing(
+        id: newId(),
+        capability: newId(),
+        peer: source,
+        incoming: true,
+        nonceA: '',
+        commitment: data['commitment'],
+        nonceB: nonce,
+        secret: newId(),
+        remoteSecret: data['secret'],
+        code: '',
+      );
+      if (_pairRequests.length >= 32) {
+        _pairRequests.remove(_pairRequests.keys.first);
+      }
+      _pairRequests[current.id] = current;
+      peers[source.id] = source;
+      pairing = current;
+      changed();
+      await _respond(request.response, 200, {
+        'id': current.id,
+        'capability': current.capability,
+        'nonce': nonce,
+      });
+      return;
+    }
+    final current = _pairRequests[data['id']];
+    if (current == null ||
+        !constantEqual(
+          current.capability,
+          data['capability']?.toString() ?? '',
+        ) ||
+        current.peer.host != request.connectionInfo!.remoteAddress.address ||
+        DateTime.now().isAfter(current.expires)) {
+      throw const HttpException('配对会话无效或已过期');
+    }
+    if (route == 'reveal') {
+      final nonce = data['nonce'];
+      if (!current.pending ||
+          current.code.isNotEmpty ||
+          nonce is! String ||
+          !RegExp(r'^[a-f0-9]{48}$').hasMatch(nonce) ||
+          sha256.convert(utf8.encode(nonce)).toString() != current.commitment) {
+        throw const HttpException('配对承诺校验失败');
+      }
+      current.nonceA = nonce;
+      current.code = pairingCode(
+        {'id': current.peer.id, 'fingerprint': current.peer.fingerprint},
+        info,
+        nonce,
+        current.nonceB,
+      );
+    } else if (route == 'confirm') {
+      if (current.code.length != 6) throw const HttpException('请先完成配对承诺校验');
+      current.remoteConfirmed = true;
+      await _completePair(current);
+    } else if (route == 'cancel') {
+      if (current.active) current.status = '已拒绝';
+    } else if (route != 'status') {
+      throw const HttpException('配对接口不存在');
+    }
+    changed();
+    await _respond(request.response, 200, {
+      'status': current.status,
+      if (current.status == '已配对') 'secret': current.secret,
+    });
   }
 
   Future<void> _handleWeb(HttpRequest request, String route) async {
@@ -946,16 +1322,26 @@ class NeighborEngine {
     HttpClient? client,
   }) async {
     final ownClient = client == null;
-    final http = client ?? HttpClient();
+    final discovery = route == 'info' || route == 'register';
+    final http = client ?? (discovery ? HttpClient() : secureClient(peer));
     http.connectionTimeout ??= const Duration(seconds: 8);
     http.findProxy = (_) => 'DIRECT';
     try {
       final request = await http
           .openUrl(
             body == null ? 'GET' : 'POST',
-            peer.uri(route).replace(queryParameters: query),
+            (discovery
+                    ? Uri(
+                        scheme: 'http',
+                        host: peer.host,
+                        port: peer.port,
+                        path: '/neighbor/v1/$route',
+                      )
+                    : peer.uri(route))
+                .replace(queryParameters: query),
           )
           .timeout(const Duration(seconds: 10));
+      if (!discovery) authorizeRequest(request, peer);
       if (body != null) {
         request.headers.contentType = ContentType.json;
         request.write(jsonEncode(body));
@@ -986,6 +1372,7 @@ class NeighborEngine {
 
   Future<void> send(Peer peer, List<File> files) async {
     if (!running) throw const HttpException('请先启动本机接收服务');
+    if (!isPaired(peer)) throw const HttpException('请先核对配对码并配对这台设备');
     if (busy) throw const HttpException('请先结束当前传输');
     if (files.isEmpty || files.length > 200) {
       throw const FormatException('每批支持 1–200 个文件');
@@ -1037,7 +1424,7 @@ class NeighborEngine {
       active = transfer;
       preparing = false;
       changed();
-      final http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+      final http = secureClient(peer);
       http.findProxy = (_) => 'DIRECT';
       _sendingClient = http;
       _sendingPeer = peer;
@@ -1138,6 +1525,7 @@ class NeighborEngine {
                   ),
             )
             .timeout(const Duration(seconds: 10));
+        authorizeRequest(request, peer);
         request.contentLength = offers[i].size - offset;
         request.headers.contentType = ContentType.binary;
         await request.addStream(
@@ -1245,6 +1633,7 @@ class NeighborEngine {
   }
 
   Future<void> stop() async {
+    cancelPairing();
     stopWebShare();
     if (active?.resumeBatch != null && !active!.terminal) {
       _finish(active!, '失败', '服务已关闭，断点已保留');
@@ -1261,7 +1650,9 @@ class NeighborEngine {
     _udp?.close();
     _udp = null;
     await _server?.close(force: true);
+    await _secureServer?.close(force: true);
     _server = null;
+    _secureServer = null;
     running = false;
     changed();
   }

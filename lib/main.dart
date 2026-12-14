@@ -13,6 +13,7 @@ import 'package:path_provider/path_provider.dart';
 import 'core/engine.dart';
 import 'core/models.dart';
 import 'core/store.dart';
+import 'core/security.dart';
 import 'platform/installed_apps.dart';
 
 const navy = Color(0xFF18364A);
@@ -28,6 +29,20 @@ Future<void> main() async {
     final downloads = Platform.isAndroid ? null : await getDownloadsDirectory();
     final store = AppStore(Directory(p.join(support.path, 'neighbor-send')));
     await store.load(p.join((downloads ?? documents).path, '邻传接收'));
+    if (Platform.isAndroid && store.settings['autoName'] == true) {
+      try {
+        final label = await const MethodChannel(
+          'neighbor_send/device',
+        ).invokeMethod<String>('name');
+        if (label != null && label.trim().isNotEmpty) {
+          store.settings['name'] =
+              '${label.trim()} · ${store.id.substring(store.id.length - 6).toUpperCase()}';
+          await store.save();
+        }
+      } catch (_) {
+        /* The stable device code still distinguishes phones. */
+      }
+    }
     final engine = NeighborEngine(store);
     await engine.start();
     runApp(NeighborApp(engine: engine));
@@ -106,7 +121,8 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Future<void> _backgroundUpdates = Future.value();
   void syncBackgroundService() {
     if (!Platform.isAndroid) return;
-    final active = engine.busy || engine.web.enabled;
+    final active =
+        engine.busy || engine.web.enabled || (engine.pairing?.active ?? false);
     if (active == _backgroundActive) return;
     _backgroundActive = active;
     _backgroundUpdates = _backgroundUpdates.then((_) async {
@@ -126,12 +142,39 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   String? _offeredSession;
   StreamSubscription<void>? _incomingListener;
   List<File> selected = [];
+  Timer? _pairPoll;
+  bool _pollingPair = false;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _pairPoll = Timer.periodic(const Duration(seconds: 1), (_) async {
+      final current = engine.pairing;
+      if (_pollingPair ||
+          current == null ||
+          current.incoming ||
+          !current.pending ||
+          !current.localConfirmed) {
+        return;
+      }
+      _pollingPair = true;
+      try {
+        await engine.pollPairing();
+      } catch (e) {
+        current.status = '连接失败';
+        engine.changed();
+        message('配对未完成：$e');
+      } finally {
+        _pollingPair = false;
+      }
+    });
     _incomingListener = engine.events.stream.listen((_) {
       syncBackgroundService();
+      if (engine.pairing?.incoming == true &&
+          engine.pairing!.pending &&
+          mounted) {
+        setState(() => page = 0);
+      }
       final transfer = engine.active;
       if (transfer != null &&
           transfer.incoming &&
@@ -145,6 +188,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _pairPoll?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_incomingListener?.cancel());
     super.dispose();
@@ -488,10 +532,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ],
           ),
           const SizedBox(height: 8),
-          const Text(
-            '邻传 1.3.1',
-            style: TextStyle(color: muted, fontSize: 12),
-          ),
+          const Text('邻传 1.4.0', style: TextStyle(color: muted, fontSize: 12)),
         ],
       ),
     ),
@@ -664,6 +705,61 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     });
   }
 
+  String deviceCode(String id) =>
+      id.substring(id.length > 6 ? id.length - 6 : 0).toUpperCase();
+  Widget _pairCard(Pairing current) => _surface(
+    Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '${current.incoming ? '配对请求：' : '正在配对：'}${current.peer.name}',
+          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+        ),
+        Text('设备码 ${deviceCode(current.peer.id)} · ${current.peer.host}'),
+        const SizedBox(height: 12),
+        const Text('请当面或通过可信方式核对两台设备的配对码，相同才确认。设备名称不能证明身份。'),
+        Center(
+          child: Text(
+            current.code,
+            style: const TextStyle(
+              fontSize: 38,
+              fontWeight: FontWeight.bold,
+              letterSpacing: 5,
+            ),
+          ),
+        ),
+        Text(
+          current.pending
+              ? (current.localConfirmed ? '本机已确认，等待对方确认…' : '等待双方确认，有效期 2 分钟')
+              : (current.status == '等待核对' ? '配对已过期，请重新发起' : current.status),
+        ),
+        Wrap(
+          spacing: 8,
+          children: [
+            if (current.pending &&
+                current.code.length == 6 &&
+                !current.localConfirmed)
+              FilledButton(
+                onPressed: () => guard(engine.confirmPairing),
+                child: const Text('配对码相同，确认'),
+              ),
+            if (current.pending)
+              TextButton(
+                onPressed: engine.cancelPairing,
+                child: const Text('拒绝／取消配对'),
+              ),
+          ],
+        ),
+      ],
+    ),
+  );
+  Future<void> pairDevice(Peer peer) async {
+    await guard(() async {
+      await engine.requestPair(peer);
+      if (mounted) setState(() => page = 0);
+    });
+  }
+
   Widget _nearby(bool wide) {
     final peers = engine.peers.values.toList()
       ..sort((a, b) => a.name.compareTo(b.name));
@@ -671,6 +767,10 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (engine.pairing != null) ...[
+          _pairCard(engine.pairing!),
+          const SizedBox(height: 16),
+        ],
         _surface(
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -872,7 +972,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
         const SizedBox(height: 22),
         const Text(
-          '局域网 HTTP 传输 · 无需账号 · 传输中可切换应用，断开后可继续上次传输',
+          '原生加密互传 · 网页分享为 HTTP · 无需账号 · 传输中可切换应用，断开后可继续上次传输',
           style: TextStyle(fontSize: 12, color: muted, height: 1.7),
         ),
       ],
@@ -914,7 +1014,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                   ),
                   const SizedBox(height: 5),
                   Text(
-                    '${peer.host}:${peer.port}',
+                    '设备码 ${deviceCode(peer.id)} · ${peer.host}',
                     style: const TextStyle(color: muted, fontSize: 12),
                   ),
                 ],
@@ -922,12 +1022,39 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ),
           ],
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 12),
+        Text(
+          engine.isPaired(peer)
+              ? '已配对 · 加密连接'
+              : (engine.identityChanged(peer)
+                    ? '设备身份已变化，请重新核对配对'
+                    : (peer.securePort == null
+                          ? '旧版本设备，请先升级'
+                          : '未配对 · 请先核对设备码')),
+          style: const TextStyle(color: muted, fontSize: 12),
+        ),
+        if (!engine.isPaired(peer))
+          OutlinedButton.icon(
+            onPressed:
+                engine.busy ||
+                    picking ||
+                    peer.securePort == null ||
+                    (engine.pairing?.active ?? false)
+                ? null
+                : () => pairDevice(peer),
+            icon: const Icon(Icons.phonelink_lock),
+            label: const Text('配对设备'),
+          ),
+        const SizedBox(height: 12),
         SizedBox(
           width: double.infinity,
           child: OutlinedButton.icon(
             onPressed:
-                engine.busy || picking || selected.isEmpty || !engine.running
+                engine.busy ||
+                    picking ||
+                    selected.isEmpty ||
+                    !engine.running ||
+                    !engine.isPaired(peer)
                 ? null
                 : () => guard(() async {
                     await engine.send(peer, List.of(selected));
@@ -1233,9 +1360,28 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('设备名称'),
-          subtitle: Text(engine.store.name),
+          subtitle: Text(
+            '${engine.store.name}\n本机设备码 ${deviceCode(engine.store.id)}',
+          ),
           trailing: const Icon(Icons.edit_outlined),
           onTap: engine.busy ? null : _rename,
+        ),
+        const SizedBox(height: 12),
+        const Text('已配对设备', style: TextStyle(fontWeight: FontWeight.w600)),
+        if (engine.security.trusted.isEmpty)
+          const Text('暂无已配对设备', style: TextStyle(color: muted)),
+        ...engine.security.trusted.entries.map(
+          (entry) => ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text(entry.value['name'] as String),
+            subtitle: Text('设备码 ${deviceCode(entry.key)}'),
+            trailing: TextButton(
+              onPressed: engine.busy
+                  ? null
+                  : () => guard(() => engine.unpair(entry.key)),
+              child: const Text('取消配对'),
+            ),
+          ),
         ),
         const Divider(),
         const SizedBox(height: 12),
@@ -1304,7 +1450,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 18),
         const Text(
-          '邻传 1.3.1\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
+          '邻传 1.4.0\n原生客户端使用 TLS 加密及设备配对。网页分享仍为 HTTP，仅在可信网络使用。\n无需注册，文件不经过云端。',
           style: TextStyle(color: muted, fontSize: 12, height: 1.8),
         ),
         TextButton(
@@ -1353,6 +1499,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
     );
     if (result != null) {
       engine.store.settings['name'] = result;
+      engine.store.settings['autoName'] = false;
       await engine.store.save();
       engine.refresh();
     }

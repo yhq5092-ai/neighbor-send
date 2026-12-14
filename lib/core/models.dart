@@ -64,13 +64,21 @@ class Peer {
     required this.host,
     required this.port,
     required this.kind,
+    this.securePort,
+    this.fingerprint,
     DateTime? seen,
   }) : seen = seen ?? DateTime.now();
   final String id, name, host, kind;
   final int port;
+  final int? securePort;
+  final String? fingerprint;
   DateTime seen;
-  Uri uri(String route) =>
-      Uri(scheme: 'http', host: host, port: port, path: '/neighbor/v1/$route');
+  Uri uri(String route) => Uri(
+    scheme: securePort == null ? 'http' : 'https',
+    host: host,
+    port: securePort ?? port,
+    path: '/neighbor/v1/$route',
+  );
 }
 
 class FileOffer {
@@ -115,9 +123,11 @@ class Transfer {
     required this.incoming,
     required this.files,
     this.remoteAddress = '',
+    this.peerId,
     this.sourceHashVerified = true,
   });
   final String id, peerName, remoteAddress;
+  final String? peerId;
   final bool incoming;
   final bool sourceHashVerified;
   final List<FileOffer> files;

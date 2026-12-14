@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:neighbor_send/core/engine.dart';
 import 'package:neighbor_send/core/models.dart';
 import 'package:neighbor_send/core/store.dart';
+import 'package:neighbor_send/core/security.dart';
 import 'package:neighbor_send/main.dart';
 
 void main() {
@@ -40,6 +41,24 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('我的安卓手机'), findsOneWidget);
       expect(tester.takeException(), isNull);
+      engine.pairing = Pairing(
+        id: 'pair',
+        capability: 'test',
+        peer: engine.peers['phone']!,
+        incoming: true,
+        nonceA: 'a',
+        nonceB: 'b',
+        secret: 'secret',
+        code: '123456',
+      );
+      engine.changed();
+      await tester.pumpAndSettle();
+      expect(find.text('123456'), findsOneWidget);
+      expect(find.text('配对码相同，确认'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      engine.pairing = null;
+      engine.changed();
+      await tester.pumpAndSettle();
       await tester.tap(find.text('网页传输'));
       await tester.pumpAndSettle();
       expect(find.text('结束分享'), findsOneWidget);

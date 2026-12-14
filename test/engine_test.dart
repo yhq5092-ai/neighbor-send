@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'pair_helpers.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:neighbor_send/core/engine.dart';
@@ -37,6 +38,7 @@ void main() {
     a = await create('电脑');
     b = await create('手机');
     target = await a.connect('127.0.0.1', port: b.actualPort);
+    await pairPeers(a, b, target);
   });
   tearDown(() async {
     await a.stop();
@@ -59,6 +61,7 @@ void main() {
     Peer peer,
     List<File> files,
   ) async {
+    await pairPeers(sender, receiver, peer);
     final sending = sender.send(peer, files);
     await waitFor(() => receiver.active?.status == '等待确认');
     await receiver.accept();
@@ -204,8 +207,9 @@ void main() {
     int size = 3,
     String name = '../../unsafe.txt',
   }) async {
-    final client = HttpClient()..findProxy = (_) => 'DIRECT';
+    final client = a.secureClient(target);
     final request = await client.postUrl(target.uri('prepare'));
+    a.authorizeRequest(request, target);
     request.headers.contentType = ContentType.json;
     request.write(
       jsonEncode({
@@ -246,6 +250,7 @@ void main() {
             },
           ),
     );
+    a.authorizeRequest(request, target);
     request.add(bytes);
     return request.close();
   }
@@ -375,7 +380,7 @@ void main() {
 
   test('interrupted upload fails and removes partial data', () async {
     final (client, auth) = await prepareRaw(size: 1000);
-    final socket = await Socket.connect('127.0.0.1', b.actualPort);
+    final socket = await secureSocket(a, b);
     try {
       final uri = target
           .uri('upload')
@@ -387,7 +392,7 @@ void main() {
             },
           );
       socket.write(
-        'POST ${uri.path}?${uri.query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n',
+        'POST ${uri.path}?${uri.query} HTTP/1.1\r\nHost: 127.0.0.1\r\n${secureHeaders(a, b)}Content-Length: 1000\r\nConnection: close\r\n\r\n',
       );
       socket.add([1, 2, 3]);
       await socket.flush();
@@ -481,6 +486,8 @@ void main() {
           name: b.store.name,
           host: '127.0.0.1',
           port: 1,
+          securePort: 1,
+          fingerprint: b.security.fingerprint,
           kind: 'desktop',
         );
         await a.send(unavailable, [source]);
@@ -492,9 +499,10 @@ void main() {
           size: bytes.length,
           hash: sha256.convert(bytes).toString(),
         );
-        final client = HttpClient()..findProxy = (_) => 'DIRECT';
+        final client = a.secureClient(target);
         try {
           final prepare = await client.postUrl(target.uri('prepare'));
+          a.authorizeRequest(prepare, target);
           prepare.headers.contentType = ContentType.json;
           prepare.write(
             jsonEncode({
@@ -518,9 +526,9 @@ void main() {
                   'offset': '0',
                 },
               );
-          final socket = await Socket.connect('127.0.0.1', b.actualPort);
+          final socket = await secureSocket(a, b);
           socket.write(
-            'POST ${uri.path}?${uri.query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ${bytes.length}\r\n\r\n',
+            'POST ${uri.path}?${uri.query} HTTP/1.1\r\nHost: 127.0.0.1\r\n${secureHeaders(a, b)}Content-Length: ${bytes.length}\r\n\r\n',
           );
           final cutoff = mode == 'complete' ? bytes.length : 262144;
           socket.add(bytes.sublist(0, cutoff));
@@ -538,6 +546,7 @@ void main() {
                     },
                   ),
             );
+            a.authorizeRequest(cancel, target);
             cancel.headers.contentType = ContentType.json;
             cancel.write('{}');
             await (await cancel.close()).drain<void>();
