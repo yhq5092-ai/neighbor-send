@@ -32,6 +32,10 @@ public class ArchiveVerification {
       if (!Arrays.equals(original, zip.getInputStream(zip.getEntry("base.apk")).readAllBytes())) throw new AssertionError("Base APK changed");
       if (!Arrays.equals(new byte[]{1,2,3,4}, zip.getInputStream(zip.getEntry("split_001.apk")).readAllBytes())) throw new AssertionError("Split missing");
     }
+    Thread.sleep(2100); // Cross the ZIP timestamp resolution boundary.
+    File repeated = new File(root, "repeated.zip");
+    AppArchiveWriter.write(repeated, List.of(base, split), "split installer required");
+    if (!Arrays.equals(Files.readAllBytes(bundle.toPath()), Files.readAllBytes(repeated.toPath()))) throw new AssertionError("Repeated export breaks resume identity");
     File broken = new File(root, "broken.zip");
     try { AppArchiveWriter.write(broken, List.of(base,new File(root,"missing.apk")), ""); throw new AssertionError("Expected error"); }
     catch (IOException expected) { if (broken.exists() || new File(broken+".partial").exists()) throw new AssertionError("Partial left behind"); }

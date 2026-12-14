@@ -83,7 +83,7 @@ class _InstalledAppPickerState extends State<InstalledAppPicker> {
                 ],
               ),
               const Text(
-                '仅分享可读取的用户应用安装包，不包含账号和应用数据。分包应用发送完整 ZIP，需分包安装工具。',
+                '分享的是当前手机的安装包，不保证其他手机能安装。分包 ZIP 需专用安装工具；CPU 架构、安卓版本或应用限制不兼容时，请从接收手机的应用商店安装。不包含账号和应用数据。',
                 style: TextStyle(fontSize: 12),
               ),
               const SizedBox(height: 12),

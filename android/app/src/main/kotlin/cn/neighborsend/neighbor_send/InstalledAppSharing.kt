@@ -1,6 +1,7 @@
 package cn.neighborsend.neighbor_send
 
 import android.app.Activity
+import android.os.Build
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
@@ -29,8 +30,11 @@ class InstalledAppSharing(private val activity: Activity) {
         @Suppress("DEPRECATION")
         return pm.getPackageInfo(name, 0)
     }
+    @Suppress("DEPRECATION")
+    private fun versionCode(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else info.versionCode.toLong()
     private fun apks(app: ApplicationInfo): List<File> =
-        listOf(File(app.sourceDir)) + (app.splitSourceDirs ?: emptyArray()).map { File(it) }
+        listOf(File(app.sourceDir)) + (app.splitSourceDirs ?: emptyArray()).sorted().map { File(it) }
     private fun safe(value: String, max: Int) = value.replace(Regex("[^\\p{L}\\p{N}._-]"), "_").take(max).ifEmpty { "app" }
     private fun icon(app: ApplicationInfo): ByteArray? = try {
         val drawable = app.loadIcon(pm)
@@ -51,7 +55,7 @@ class InstalledAppSharing(private val activity: Activity) {
                         val info = packageInfo(app.packageName)
                         val files = apks(app)
                         mapOf("package" to app.packageName, "name" to app.loadLabel(pm).toString(),
-                            "version" to (info.versionName ?: info.longVersionCode.toString()),
+                            "version" to (info.versionName ?: versionCode(info).toString()),
                             "bytes" to files.sumOf { it.length() }, "split" to (files.size > 1),
                             "readable" to files.all { it.isFile && it.canRead() }, "icon" to icon(app))
                     }.sortedBy { (it["name"] as String).lowercase(Locale.getDefault()) }
@@ -64,7 +68,7 @@ class InstalledAppSharing(private val activity: Activity) {
                     val directory = File(activity.filesDir, "shared-apps/${UUID.randomUUID()}")
                     require(directory.mkdirs()) { "无法创建安装包目录，请检查剩余空间" }
                     val label = app.loadLabel(pm).toString()
-                    val version = info.versionName ?: info.longVersionCode.toString()
+                    val version = info.versionName ?: versionCode(info).toString()
                     val extension = if (files.size == 1) ".apk" else "_完整分包.zip"
                     val target = File(directory, "${safe(label, 24)}_${safe(version, 16)}$extension")
                     try {
@@ -78,7 +82,7 @@ class InstalledAppSharing(private val activity: Activity) {
                             Windows、Mac只能保存该安卓安装包，不能作为本机应用直接运行。
                         """.trimIndent())
                         val after = packageInfo(name)
-                        require(after.longVersionCode == info.longVersionCode && after.lastUpdateTime == info.lastUpdateTime) { "应用在准备期间发生更新，请重新选择" }
+                        require(versionCode(after) == versionCode(info) && after.lastUpdateTime == info.lastUpdateTime) { "应用在准备期间发生更新，请重新选择" }
                         mapOf("path" to target.absolutePath, "split" to (files.size > 1))
                     } catch (e: Exception) { directory.deleteRecursively(); throw e }
                 }

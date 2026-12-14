@@ -463,7 +463,13 @@ void main() {
     },
   );
 
-  for (final mode in ['partial', 'corrupt', 'complete']) {
+  for (final mode in [
+    'partial',
+    'corrupt',
+    'complete',
+    'receiver-cancel',
+    'sender-cancel',
+  ]) {
     test(
       'durable resume after real TCP interruption and both engine restarts: $mode',
       () async {
@@ -520,6 +526,22 @@ void main() {
           socket.add(bytes.sublist(0, cutoff));
           await socket.flush();
           await waitFor(() => b.active!.bytes >= cutoff);
+          if (mode == 'receiver-cancel') b.cancel();
+          if (mode == 'sender-cancel') {
+            final cancel = await client.postUrl(
+              target
+                  .uri('cancel')
+                  .replace(
+                    queryParameters: {
+                      'session': auth['session'],
+                      'token': auth['token'],
+                    },
+                  ),
+            );
+            cancel.headers.contentType = ContentType.json;
+            cancel.write('{}');
+            await (await cancel.close()).drain<void>();
+          }
           socket.destroy();
           await waitFor(() => b.active!.terminal && !b.active!.writing);
           final key = b.resumeCache.key('${a.store.id}:$batch', 0);
@@ -547,6 +569,9 @@ void main() {
           await continuation;
           expect(a.active!.status, '已完成');
           expect(b.active!.status, '已完成');
+          final reused = mode == 'corrupt' ? 0 : cutoff;
+          expect(a.active!.resumedBytes, reused);
+          expect(b.active!.resumedBytes, reused);
           expect(await File(b.active!.paths.single).readAsBytes(), bytes);
           expect(a.pendingSend, isNull);
           expect(await Directory(b.store.receivePath).list().length, 1);

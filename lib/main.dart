@@ -921,7 +921,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ),
           if (!transfer.terminal)
-            TextButton(onPressed: engine.cancel, child: const Text('取消传输')),
+            TextButton(onPressed: engine.cancel, child: const Text('停止并保留断点')),
         ],
         if (transfer.resumedBytes > 0)
           Padding(

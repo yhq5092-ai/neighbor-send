@@ -819,7 +819,7 @@ class NeighborEngine {
       try {
         await sink?.close();
       } catch (_) {}
-      if (discard || transfer.status == '已取消' || transfer.status == '已拒绝') {
+      if (discard) {
         await resumeCache.reset(key);
       }
       transfer.writing = false;
@@ -1099,7 +1099,7 @@ class NeighborEngine {
     final peer = _sendingPeer;
     if (peer != null && _remoteSession != null) {
       // The token lives in the sending session query; closing the connection also
-      // makes an in-flight receiver fail and clean up its temporary file.
+      // interrupts the upload; resumable receivers keep their partial file.
       unawaited(_cancelRemote(peer, transfer));
     }
     // If prepare has not answered, keep its connection long enough to obtain
