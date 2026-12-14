@@ -34,6 +34,7 @@ void main() {
       method,
       Uri.parse('http://127.0.0.1:${engine.actualPort}/web$path'),
     );
+    request.persistentConnection = false;
     if (auth && engine.web.token != null) {
       request.headers.set('X-Neighbor-Key', engine.web.token!);
     }

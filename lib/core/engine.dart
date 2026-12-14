@@ -757,6 +757,7 @@ class NeighborEngine {
       ),
     );
     IOSink? sink;
+    Map<String, dynamic>? success;
     transfer.writing = true;
     var received = 0;
     try {
@@ -808,10 +809,7 @@ class NeighborEngine {
       transfer.activity = DateTime.now();
       if (transfer.completed == transfer.files.length) _finish(transfer, '已完成');
       changed();
-      await _respond(request.response, 200, {
-        'ok': true,
-        'sha256': digest.toString(),
-      });
+      success = {'ok': true, 'sha256': digest.toString()};
     } catch (e) {
       if (!transfer.terminal) {
         _finish(transfer, '失败', e is FormatException ? e.message : '接收失败：$e');
@@ -831,6 +829,9 @@ class NeighborEngine {
       transfer.writing = false;
       changed();
     }
+    // Complete disk cleanup before acknowledging: the browser immediately sends
+    // the next file after this response (notably observable on Windows).
+    if (success != null) await _respond(request.response, 200, success);
   }
 
   Future<void> _receiveResumable(HttpRequest request, Transfer transfer) async {
@@ -846,6 +847,7 @@ class NeighborEngine {
     transfer.writing = true;
     IOSink? sink;
     var discard = false;
+    var success = false;
     try {
       final state = await resumeCache.state(key, offer);
       if (offset != state['offset']) throw const FormatException('断点改变，请重试续传');
@@ -913,7 +915,7 @@ class NeighborEngine {
       transfer.uploaded.add(offer.id);
       transfer.completed++;
       if (transfer.completed == transfer.files.length) _finish(transfer, '已完成');
-      await _respond(request.response, 200, {'ok': true, 'sha256': offer.hash});
+      success = true;
     } catch (e) {
       if (!transfer.terminal) _finish(transfer, '失败', '$e；已保留断点，可重新继续传输');
       try {
@@ -930,6 +932,9 @@ class NeighborEngine {
       }
       transfer.writing = false;
       changed();
+    }
+    if (success) {
+      await _respond(request.response, 200, {'ok': true, 'sha256': offer.hash});
     }
   }
 
