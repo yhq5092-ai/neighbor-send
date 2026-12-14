@@ -661,6 +661,7 @@ class NeighborEngine {
       final transfer = Transfer(
         id: newId(),
         peerName: '网页浏览器',
+        sourceHashVerified: false,
         incoming: true,
         files: offers,
         remoteAddress: request.connectionInfo!.remoteAddress.address,

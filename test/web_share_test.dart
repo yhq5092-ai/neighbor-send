@@ -128,6 +128,7 @@ void main() {
         200,
       );
       expect(engine.active!.status, '已完成');
+      expect(engine.active!.sourceHashVerified, isFalse);
       expect(await File('${root.path}/receive/原图.bin').readAsBytes(), bytes);
       expect(await File('${root.path}/receive/空.txt').length(), 0);
       expect(engine.active!.completed, 2);

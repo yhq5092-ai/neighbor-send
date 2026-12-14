@@ -115,9 +115,11 @@ class Transfer {
     required this.incoming,
     required this.files,
     this.remoteAddress = '',
+    this.sourceHashVerified = true,
   });
   final String id, peerName, remoteAddress;
   final bool incoming;
+  final bool sourceHashVerified;
   final List<FileOffer> files;
   String? resumeBatch;
   String token = newId();

@@ -1047,10 +1047,12 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ),
           ),
         if (transfer.status == '已完成')
-          const Padding(
-            padding: EdgeInsets.only(top: 12),
+          Padding(
+            padding: const EdgeInsets.only(top: 12),
             child: Text(
-              '所有文件已通过 SHA-256 完整性校验',
+              transfer.sourceHashVerified
+                  ? '所有文件已通过 SHA-256 完整性校验'
+                  : '网页上传已保存；未进行发送端原文件哈希比对',
               style: TextStyle(color: Color(0xFF238362), fontSize: 13),
             ),
           ),
