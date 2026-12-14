@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:qr_flutter/qr_flutter.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'core/engine.dart';
@@ -105,7 +106,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
   Future<void> _backgroundUpdates = Future.value();
   void syncBackgroundService() {
     if (!Platform.isAndroid) return;
-    final active = engine.busy;
+    final active = engine.busy || engine.web.enabled;
     if (active == _backgroundActive) return;
     _backgroundActive = active;
     _backgroundUpdates = _backgroundUpdates.then((_) async {
@@ -488,7 +489,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 8),
           const Text(
-            '邻传 1.2.0 · 实训版',
+            '邻传 1.3.0 · 实训版',
             style: TextStyle(color: muted, fontSize: 12),
           ),
         ],
@@ -567,6 +568,102 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
       );
 
+  Future<void> webSharing() async {
+    await guard(() async {
+      if (!engine.web.enabled) engine.startWebShare(List.of(selected));
+      var host = engine.addresses.isEmpty
+          ? '127.0.0.1'
+          : engine.addresses.first;
+      await showDialog<void>(
+        context: context,
+        builder: (context) => StatefulBuilder(
+          builder: (context, update) => StreamBuilder<void>(
+            stream: engine.events.stream,
+            builder: (context, _) {
+              final enabled = engine.web.enabled;
+              final link = enabled
+                  ? engine.web.link(host, engine.actualPort)
+                  : '';
+              return AlertDialog(
+                title: const Text('网页传输'),
+                content: SizedBox(
+                  width: 400,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '另一台设备连接同一个局域网，用浏览器扫码或输入完整链接。无需安装邻传，也不需要电脑。',
+                        ),
+                        const SizedBox(height: 12),
+                        if (enabled) ...[
+                          if (engine.addresses.length > 1)
+                            DropdownButton<String>(
+                              isExpanded: true,
+                              value: host,
+                              items: engine.addresses
+                                  .map(
+                                    (ip) => DropdownMenuItem(
+                                      value: ip,
+                                      child: Text(ip),
+                                    ),
+                                  )
+                                  .toList(),
+                              onChanged: (value) {
+                                if (value != null) update(() => host = value);
+                              },
+                            ),
+                          Center(
+                            child: Container(
+                              color: Colors.white,
+                              padding: const EdgeInsets.all(8),
+                              child: QrImageView(data: link, size: 220),
+                            ),
+                          ),
+                          SelectableText(link),
+                          TextButton.icon(
+                            onPressed: () async {
+                              await Clipboard.setData(
+                                ClipboardData(text: link),
+                              );
+                              message('完整链接已复制');
+                            },
+                            icon: const Icon(Icons.copy),
+                            label: const Text('复制链接'),
+                          ),
+                          Text(
+                            '已分享 ${engine.web.files.length} 个文件；浏览器上传仍需你确认。',
+                          ),
+                          const Text(
+                            '链接有效期 1 小时；保持邻传运行。关闭此窗口仍继续分享。HTTP 未加密，请仅在可信局域网使用；网页端暂不支持后台和断点续传。',
+                            style: TextStyle(fontSize: 12, color: muted),
+                          ),
+                        ] else
+                          const Text('分享已关闭或过期，旧链接无法继续访问。'),
+                      ],
+                    ),
+                  ),
+                ),
+                actions: [
+                  if (enabled)
+                    TextButton(
+                      onPressed: engine.stopWebShare,
+                      child: const Text('结束分享'),
+                    ),
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: const Text('关闭窗口'),
+                  ),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+    });
+  }
+
   Widget _nearby(bool wide) {
     final peers = engine.peers.values.toList()
       ..sort((a, b) => a.name.compareTo(b.name));
@@ -601,6 +698,16 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
                     onPressed: engine.busy || picking ? null : pickFiles,
                     icon: const Icon(Icons.add_rounded),
                     label: const Text('选择文件'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed:
+                        !engine.running ||
+                            picking ||
+                            (engine.busy && !engine.web.enabled)
+                        ? null
+                        : webSharing,
+                    icon: const Icon(Icons.qr_code_2),
+                    label: Text(engine.web.enabled ? '网页分享中' : '网页传输'),
                   ),
                   if (Platform.isAndroid)
                     OutlinedButton.icon(
@@ -909,7 +1016,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 6),
           Text(
-            '${transfer.completed}/${transfer.files.length} 个已校验 · ${formatBytes(transfer.bytes)} / ${formatBytes(transfer.total)}${transfer.status == '传输中' ? ' · ${formatBytes(transfer.speed)}/s' : ''}',
+            '${transfer.completed}/${transfer.files.length} 个已完成 · ${formatBytes(transfer.bytes)} / ${formatBytes(transfer.total)}${transfer.status == '传输中' ? ' · ${formatBytes(transfer.speed)}/s' : ''}',
             style: const TextStyle(color: muted, fontSize: 12),
           ),
           if (transfer.timeEstimateLabel().isNotEmpty)
@@ -1195,7 +1302,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 18),
         const Text(
-          '邻传 1.2.0\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
+          '邻传 1.3.0\n局域网 HTTP 传输，未启用传输加密。\n无需注册，文件不经过云端。',
           style: TextStyle(color: muted, fontSize: 12, height: 1.8),
         ),
         TextButton(

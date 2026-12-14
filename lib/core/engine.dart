@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'discovery.dart';
 import 'resume.dart';
+import 'web_share.dart';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'models.dart';
@@ -22,6 +23,24 @@ class NeighborEngine {
   late final ResumeCache resumeCache = ResumeCache(
     Directory(p.join(store.root.path, 'resume')),
   );
+  final web = WebShare();
+  void startWebShare(List<File> files) {
+    if (!running || busy) throw const HttpException('请先启动服务并结束当前传输');
+    stopWebShare();
+    web.start(files);
+    changed();
+  }
+
+  void stopWebShare() {
+    if (active != null &&
+        web.sessions.contains(active!.id) &&
+        !active!.terminal) {
+      _finish(active!, '已取消', '网页分享已结束');
+    }
+    web.stop();
+    changed();
+  }
+
   Map<String, dynamic>? pendingSend;
   File get _pendingFile => File(p.join(store.root.path, 'pending-send.json'));
   Future<void> retryPending() async {
@@ -103,6 +122,7 @@ class NeighborEngine {
     'port': actualPort,
   };
   bool get busy =>
+      web.downloads > 0 ||
       preparing ||
       _sendingClient != null ||
       (active != null && (!active!.terminal || active!.writing));
@@ -138,6 +158,7 @@ class NeighborEngine {
         if (subnetDiscoveryEnabled) unawaited(discoverLocal());
       }
       _timer = Timer.periodic(const Duration(seconds: 2), (_) {
+        if (web.token != null && !web.enabled) stopWebShare();
         _tick();
       });
     } catch (e) {
@@ -479,6 +500,15 @@ class NeighborEngine {
   Future<void> _handle(HttpRequest request) async {
     try {
       final route = request.uri.path;
+      if (route == '/web' || route.startsWith('/web/')) {
+        await web.handle(
+          request,
+          store.name,
+          (route) => _handleWeb(request, route),
+          changed,
+        );
+        return;
+      }
       if (route == '/neighbor/v1/info' && request.method == 'GET') {
         await _respond(request.response, 200, info);
         return;
@@ -605,6 +635,71 @@ class NeighborEngine {
     }
   }
 
+  Future<void> _handleWeb(HttpRequest request, String route) async {
+    if (route == '/web/prepare' && request.method == 'POST') {
+      if (busy) throw const HttpException('邻传正在处理另一批文件');
+      final accessToken = web.token;
+      final data = await _readJson(request);
+      if (!web.enabled || accessToken != web.token) {
+        throw const HttpException('分享已结束');
+      }
+      if (busy) throw const HttpException('邻传正在处理另一批文件');
+      final raw = data['files'];
+      if (raw is! List || raw.isEmpty || raw.length > 200) {
+        throw const FormatException('每批支持 1–200 个文件');
+      }
+      final offers = raw
+          .map(
+            (item) => FileOffer.fromJson({
+              'id': newId(),
+              'name': item['name'],
+              'size': item['size'],
+              'sha256': '0' * 64,
+            }),
+          )
+          .toList();
+      final transfer = Transfer(
+        id: newId(),
+        peerName: '网页浏览器',
+        incoming: true,
+        files: offers,
+        remoteAddress: request.connectionInfo!.remoteAddress.address,
+      );
+      active = transfer;
+      if (_sessions.length >= 128) _sessions.remove(_sessions.keys.first);
+      _sessions[transfer.id] = transfer;
+      web.sessions.add(transfer.id);
+      changed();
+      await _respond(request.response, 200, {
+        'session': transfer.id,
+        'token': transfer.token,
+        'files': offers.map((f) => f.id).toList(),
+      });
+      return;
+    }
+    if (['/web/decision', '/web/cancel', '/web/upload'].contains(route)) {
+      final transfer = _authorized(request);
+      if (!web.sessions.contains(transfer.id)) {
+        throw const HttpException('网页会话无效');
+      }
+      if (route == '/web/decision' && request.method == 'GET') {
+        await _respond(request.response, 200, {
+          'status': transfer.status,
+          'error': transfer.error,
+        });
+      } else if (route == '/web/cancel' && request.method == 'POST') {
+        if (!transfer.terminal) _finish(transfer, '已取消', '浏览器停止了传输');
+        await _respond(request.response, 200, {'ok': true});
+      } else if (route == '/web/upload' && request.method == 'POST') {
+        await _receive(request, transfer, verifySourceHash: false);
+      } else {
+        await _respond(request.response, 405, {'error': '请求方法不支持'});
+      }
+      return;
+    }
+    await _respond(request.response, 404, {'error': '页面不存在'});
+  }
+
   Future<void> accept() async {
     final transfer = active;
     if (transfer == null || !transfer.incoming || transfer.status != '等待确认') {
@@ -632,7 +727,11 @@ class NeighborEngine {
     }
   }
 
-  Future<void> _receive(HttpRequest request, Transfer transfer) async {
+  Future<void> _receive(
+    HttpRequest request,
+    Transfer transfer, {
+    bool verifySourceHash = true,
+  }) async {
     if (transfer.status != '传输中' || transfer.writing) {
       await _respond(request.response, 409, {'error': '当前不能接收文件'});
       return;
@@ -665,7 +764,9 @@ class NeighborEngine {
       changed();
       sink = temp.openWrite();
       await for (final chunk in request.timeout(const Duration(seconds: 30))) {
-        if (transfer.terminal) throw const HttpException('传输已结束');
+        if (transfer.terminal || (!verifySourceHash && !web.enabled)) {
+          throw const HttpException('传输已结束');
+        }
         received += chunk.length;
         if (received > offer.size) throw const FormatException('文件大小超过声明值');
         sink.add(chunk);
@@ -678,7 +779,9 @@ class NeighborEngine {
       await sink.flush();
       await sink.close();
       sink = null;
-      if (transfer.terminal) throw const HttpException('传输已结束');
+      if (transfer.terminal || (!verifySourceHash && !web.enabled)) {
+        throw const HttpException('传输已结束');
+      }
       if (received != offer.size) throw const FormatException('文件大小不一致');
       // Keep the sender waiting while computing the streaming checksum.
       final digest = await sha256
@@ -689,10 +792,12 @@ class NeighborEngine {
             }),
           )
           .first;
-      if (digest.toString() != offer.hash) {
+      if (verifySourceHash && digest.toString() != offer.hash) {
         throw const FormatException('SHA-256 校验不一致');
       }
-      if (transfer.terminal) throw const HttpException('传输已结束');
+      if (transfer.terminal || (!verifySourceHash && !web.enabled)) {
+        throw const HttpException('传输已结束');
+      }
       final destination = uniquePath(transfer.directory!, offer.name);
       await temp.rename(destination);
       transfer.paths.add(destination);
@@ -1134,6 +1239,7 @@ class NeighborEngine {
   }
 
   Future<void> stop() async {
+    stopWebShare();
     if (active?.resumeBatch != null && !active!.terminal) {
       _finish(active!, '失败', '服务已关闭，断点已保留');
       _sendingClient?.close(force: true);

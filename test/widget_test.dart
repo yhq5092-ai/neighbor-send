@@ -40,6 +40,15 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('我的安卓手机'), findsOneWidget);
       expect(tester.takeException(), isNull);
+      await tester.tap(find.text('网页传输'));
+      await tester.pumpAndSettle();
+      expect(find.text('结束分享'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('结束分享'));
+      await tester.pumpAndSettle();
+      expect(engine.web.enabled, isFalse);
+      await tester.tap(find.text('关闭窗口'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('传输记录').last);
       await tester.pumpAndSettle();
       expect(find.text('还没有传输记录'), findsOneWidget);
