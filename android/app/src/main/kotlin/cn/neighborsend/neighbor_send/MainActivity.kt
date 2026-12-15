@@ -31,6 +31,22 @@ class MainActivity : FlutterActivity() {
                 if (call.method == "name") result.success("${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
                 else result.notImplemented()
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/install")
+            .setMethodCallHandler { call, result ->
+                try {
+                    when (call.method) {
+                        "canInstall" -> result.success(packageManager.canRequestPackageInstalls())
+                        "openSettings" -> {
+                            startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                android.net.Uri.parse("package:$packageName")))
+                            result.success(null)
+                        }
+                        else -> result.notImplemented()
+                    }
+                } catch (e: Exception) {
+                    result.error("INSTALL_PERMISSION", "无法打开安装权限设置，请在系统设置中允许邻传安装应用，或先导出 APK：${e.message}", null)
+                }
+            }
         appSharing = InstalledAppSharing(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "neighbor_send/apps")
             .setMethodCallHandler { call, result -> appSharing!!.handle(call.method, call.arguments, result) }

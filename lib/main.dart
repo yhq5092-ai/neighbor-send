@@ -15,6 +15,7 @@ import 'core/models.dart';
 import 'core/store.dart';
 import 'core/security.dart';
 import 'platform/installed_apps.dart';
+import 'platform/apk_installation.dart';
 
 const navy = Color(0xFF18364A);
 const blue = Color(0xFF176BE8);
@@ -532,7 +533,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
             ],
           ),
           const SizedBox(height: 8),
-          const Text('邻传 1.4.0', style: TextStyle(color: muted, fontSize: 12)),
+          const Text('邻传 1.4.1', style: TextStyle(color: muted, fontSize: 12)),
         ],
       ),
     ),
@@ -1202,10 +1203,40 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
       ),
       TextButton(
         onPressed: () => guard(() async {
+          if (Platform.isAndroid && p.extension(path).toLowerCase() == '.apk') {
+            final allowed = await ApkInstallation.ensureAllowed(() async {
+              if (!mounted) return false;
+              return await showDialog<bool>(
+                    context: context,
+                    builder: (context) => AlertDialog(
+                      title: const Text('允许邻传请求安装应用'),
+                      content: const Text(
+                        '要安装收到的 APK，需要在系统设置中开启邻传的“允许来自此来源的应用”。只安装你信任的安装包。开启后返回邻传，再次点击“安装”，由系统安装器确认。',
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(context, false),
+                          child: const Text('暂不'),
+                        ),
+                        FilledButton(
+                          onPressed: () => Navigator.pop(context, true),
+                          child: const Text('去设置'),
+                        ),
+                      ],
+                    ),
+                  ) ??
+                  false;
+            });
+            if (!allowed) return;
+          }
           final result = await OpenFilex.open(path);
           if (result.type != ResultType.done) message(result.message);
         }),
-        child: const Text('打开'),
+        child: Text(
+          Platform.isAndroid && p.extension(path).toLowerCase() == '.apk'
+              ? '安装'
+              : '打开',
+        ),
       ),
       if (Platform.isAndroid)
         TextButton(
@@ -1450,7 +1481,7 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
         ),
         const SizedBox(height: 18),
         const Text(
-          '邻传 1.4.0\n原生客户端使用 TLS 加密及设备配对。网页分享仍为 HTTP，仅在可信网络使用。\n无需注册，文件不经过云端。',
+          '邻传 1.4.1\n原生客户端使用 TLS 加密及设备配对。网页分享仍为 HTTP，仅在可信网络使用。\n无需注册，文件不经过云端。',
           style: TextStyle(color: muted, fontSize: 12, height: 1.8),
         ),
         TextButton(
